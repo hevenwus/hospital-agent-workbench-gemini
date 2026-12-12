@@ -1,0 +1,192 @@
+"use client";
+
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { Loader2, Send } from "lucide-react";
+import { postChat } from "@/lib/api";
+import type { ChatMessage, SessionSummary } from "@/lib/types";
+import { uid } from "@/lib/utils";
+import { MessageBubble } from "./MessageBubble";
+
+const SUGGESTIONS = [
+  "我头痛两天了，还有点低烧，该看哪个科？",
+  "阿司匹林和华法林能一起吃吗？",
+  "帮我查一下神经内科明天有没有号",
+  "职工医保看普通内科大概能报多少？",
+];
+
+export function ChatPanel({
+  sessionId,
+  messages,
+  onMessagesChange,
+  onSessionMeta,
+}: {
+  sessionId: string | null;
+  messages: ChatMessage[];
+  onMessagesChange: (sessionId: string, messages: ChatMessage[]) => void;
+  onSessionMeta: (meta: SessionSummary) => void;
+}) {
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, loading]);
+
+  const send = async (text: string) => {
+    const content = text.trim();
+    if (!content || loading) return;
+
+    setError(null);
+    setLoading(true);
+
+    const userMsg: ChatMessage = {
+      id: uid("u"),
+      role: "user",
+      content,
+      created_at: Date.now(),
+    };
+
+    const optimistic = [...messages, userMsg];
+    const localSession = sessionId || uid("sess");
+    onMessagesChange(localSession, optimistic);
+    setInput("");
+
+    try {
+      const res = await postChat({
+        message: content,
+        session_id: sessionId,
+      });
+
+      const assistant: ChatMessage = {
+        id: uid("a"),
+        role: "assistant",
+        content: res.reply,
+        agent_path: res.agent_path,
+        risk_level: res.risk_level,
+        tool_calls: res.tool_calls,
+        latency_ms: res.latency_ms,
+        requires_hitl: res.requires_hitl,
+        hitl_token: res.hitl_token,
+        hitl_status: res.requires_hitl && res.hitl_token ? "pending" : undefined,
+        created_at: Date.now(),
+      };
+
+      const next = [...optimistic, assistant];
+      onMessagesChange(res.session_id, next);
+      onSessionMeta({
+        id: res.session_id,
+        title: content.slice(0, 28) + (content.length > 28 ? "…" : ""),
+        updated_at: Date.now(),
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "发送失败");
+      onMessagesChange(localSession, optimistic);
+    } finally {
+      setLoading(false);
+      inputRef.current?.focus();
+    }
+  };
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void send(input);
+  };
+
+  const handleHitlDone = (
+    msgId: string,
+    status: "approved" | "rejected" | "expired",
+    reply?: string
+  ) => {
+    if (!sessionId) return;
+    const next = messages.map((m) => {
+      if (m.id !== msgId) return m;
+      return {
+        ...m,
+        hitl_status: status,
+        content: reply || m.content,
+        requires_hitl: false,
+      };
+    });
+    onMessagesChange(sessionId, next);
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-slate-50">
+      <div className="chat-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6">
+        {messages.length === 0 && (
+          <div className="mx-auto max-w-xl py-10 text-center">
+            <h2 className="text-lg font-semibold text-slate-800">医院 Agent 工作台</h2>
+            <p className="mt-2 text-sm text-slate-500">
+              分诊 · 预约 · 保险 · 药品安全。高风险请求会进入医生审批。
+            </p>
+            <div className="mt-6 grid gap-2 sm:grid-cols-2">
+              {SUGGESTIONS.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => void send(s)}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left text-sm text-slate-700 shadow-sm hover:border-hospital-200 hover:bg-hospital-50"
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((m) => (
+          <MessageBubble key={m.id} message={m} onHitlDone={handleHitlDone} />
+        ))}
+
+        {loading && (
+          <div className="flex items-center gap-2 text-sm text-slate-500">
+            <Loader2 className="h-4 w-4 animate-spin text-hospital-600" />
+            Agent 正在处理（护栏 → 调度 → 专家）…
+          </div>
+        )}
+
+        {error && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+            {error}
+          </div>
+        )}
+
+        <div ref={bottomRef} />
+      </div>
+
+      <form onSubmit={onSubmit} className="border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-3xl items-end gap-2">
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void send(input);
+              }
+            }}
+            placeholder="描述症状、问药品相互作用、查号源或医保…"
+            className="max-h-32 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm outline-none focus:border-hospital-300 focus:bg-white focus:ring-2 focus:ring-hospital-100"
+            disabled={loading}
+          />
+          <button
+            type="submit"
+            disabled={loading || !input.trim()}
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-hospital-600 text-white hover:bg-hospital-700 disabled:opacity-50"
+            aria-label="发送"
+          >
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+          </button>
+        </div>
+        <p className="mx-auto mt-2 max-w-3xl text-[11px] text-slate-400">
+          仅供参考，不构成诊疗建议。危急情况请立即就医或拨打急救电话。
+        </p>
+      </form>
+    </div>
+  );
+}

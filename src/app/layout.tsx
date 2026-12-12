@@ -1,0 +1,17 @@
+import type { Metadata } from "next";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "医院 Agent 工作台",
+  description: "分诊 / 预约 / 保险 / 药品安全 · 多 Agent + HITL 护栏",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{ children: React.ReactNode }>) {
+  return (
+    <html lang="zh-CN">
+      <body className="h-full">{children}</body>
+    </html>
+  );
+}

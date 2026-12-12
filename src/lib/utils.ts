@@ -1,0 +1,31 @@
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export function uid(prefix = "id") {
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function formatTime(ts: number) {
+  return new Date(ts).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+const AGENT_LABEL: Record<string, string> = {
+  supervisor: "调度",
+  triage: "分诊",
+  appointment: "预约",
+  insurance: "保险",
+  drug: "药品",
+  final: "汇总",
+  input_guardrail: "安全拦截",
+};
+
+export function agentLabel(name: string) {
+  return AGENT_LABEL[name] || name;
+}

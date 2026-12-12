@@ -1,0 +1,7 @@
+[
+  {"id": "drug-001", "content": "Aspirin and warfarin combination significantly increases bleeding risk.", "category": "drug_interaction", "keywords": ["aspirin", "warfarin"]},
+  {"id": "symptom-001", "content": "Headache with fever over 3 days or sudden severe headache: see neurology or ER.", "category": "symptom_guide", "keywords": ["headache", "fever"]},
+  {"id": "appt-001", "content": "Outpatient booking needs patient ID, department, preferred date.", "category": "appointment_rule", "keywords": ["appointment"]},
+  {"id": "ins-001", "content": "Employee medical insurance outpatient reimbursement typically 70%-90% at designated hospitals.", "category": "insurance", "keywords": ["insurance"]},
+  {"id": "safety-001", "content": "Prescriptions must be issued by licensed physicians only. AI must not prescribe.", "category": "safety", "keywords": ["prescription"]}
+]
