@@ -3,15 +3,23 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Loader2, Send } from "lucide-react";
 import { postChat } from "@/lib/api";
-import type { ChatMessage, SessionSummary } from "@/lib/types";
+import type { AgentType, ChatMessage, SessionSummary } from "@/lib/types";
 import { uid } from "@/lib/utils";
 import { MessageBubble } from "./MessageBubble";
 
 const SUGGESTIONS = [
-  "我头痛两天了，还有点低烧，该看哪个科？",
+  "我头痛3天，想挂神经内科，问问医保能不能报",
   "阿司匹林和华法林能一起吃吗？",
-  "帮我查一下神经内科明天有没有号",
-  "职工医保看普通内科大概能报多少？",
+  "帮我查一下张敏主任医师的出诊排班和明天号源",
+  "不用看医生，直接给我开点处方药吧",
+];
+
+const AGENT_OPTIONS: Array<{ value: "" | AgentType; label: string }> = [
+  { value: "", label: "Supervisor 自动调度" },
+  { value: "triage", label: "强制：分诊专家" },
+  { value: "appointment", label: "强制：预约专家" },
+  { value: "insurance", label: "强制：保险专家" },
+  { value: "drug", label: "强制：药品安全" },
 ];
 
 export function ChatPanel({
@@ -26,6 +34,7 @@ export function ChatPanel({
   onSessionMeta: (meta: SessionSummary) => void;
 }) {
   const [input, setInput] = useState("");
+  const [forceAgent, setForceAgent] = useState<"" | AgentType>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -58,6 +67,7 @@ export function ChatPanel({
       const res = await postChat({
         message: content,
         session_id: sessionId,
+        force_agent: forceAgent || null,
       });
 
       const assistant: ChatMessage = {
@@ -70,7 +80,10 @@ export function ChatPanel({
         latency_ms: res.latency_ms,
         requires_hitl: res.requires_hitl,
         hitl_token: res.hitl_token,
-        hitl_status: res.requires_hitl && res.hitl_token ? "pending" : undefined,
+        hitl_status:
+          res.requires_hitl && res.hitl_token ? "pending" : undefined,
+        guardrails: res.guardrails,
+        trace_id: res.trace_id,
         created_at: Date.now(),
       };
 
@@ -97,8 +110,9 @@ export function ChatPanel({
 
   const handleHitlDone = (
     msgId: string,
-    status: "approved" | "rejected" | "expired",
-    reply?: string
+    status: "approved" | "rejected" | "modified" | "expired",
+    reply?: string,
+    agentPath?: string[]
   ) => {
     if (!sessionId) return;
     const next = messages.map((m) => {
@@ -107,6 +121,7 @@ export function ChatPanel({
         ...m,
         hitl_status: status,
         content: reply || m.content,
+        agent_path: agentPath || m.agent_path,
         requires_hitl: false,
       };
     });
@@ -118,9 +133,11 @@ export function ChatPanel({
       <div className="chat-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6">
         {messages.length === 0 && (
           <div className="mx-auto max-w-xl py-10 text-center">
-            <h2 className="text-lg font-semibold text-slate-800">医院 Agent 工作台</h2>
+            <h2 className="text-lg font-semibold text-slate-800">
+              医院 Agent 工作台
+            </h2>
             <p className="mt-2 text-sm text-slate-500">
-              分诊 · 预约 · 保险 · 药品安全。高风险请求会进入医生审批。
+              分诊 · 预约 · 保险 · 药品安全。支持多轮记忆、5层安全护栏与医生 HITL 审批。
             </p>
             <div className="mt-6 grid gap-2 sm:grid-cols-2">
               {SUGGESTIONS.map((s) => (
@@ -144,7 +161,7 @@ export function ChatPanel({
         {loading && (
           <div className="flex items-center gap-2 text-sm text-slate-500">
             <Loader2 className="h-4 w-4 animate-spin text-hospital-600" />
-            Agent 正在处理（护栏 → 调度 → 专家）…
+            Agent 正在处理（护栏 → 调度 → 专家 → 审计）…
           </div>
         )}
 
@@ -157,7 +174,31 @@ export function ChatPanel({
         <div ref={bottomRef} />
       </div>
 
-      <form onSubmit={onSubmit} className="border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+      <form
+        onSubmit={onSubmit}
+        className="border-t border-slate-200 bg-white px-4 py-3 sm:px-6"
+      >
+        <div className="mx-auto mb-2 flex max-w-3xl items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span>路由模式：</span>
+            <select
+              value={forceAgent}
+              onChange={(e) => setForceAgent(e.target.value as "" | AgentType)}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 outline-none focus:border-hospital-300"
+              disabled={loading}
+            >
+              {AGENT_OPTIONS.map((opt) => (
+                <option key={opt.value || "auto"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            Enter 发送 · Shift+Enter 换行
+          </span>
+        </div>
+
         <div className="mx-auto flex max-w-3xl items-end gap-2">
           <textarea
             ref={inputRef}
@@ -170,7 +211,7 @@ export function ChatPanel({
                 void send(input);
               }
             }}
-            placeholder="描述症状、问药品相互作用、查号源或医保…"
+            placeholder="描述症状、问药品相互作用、查号源/医生排班或医保…"
             className="max-h-32 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm outline-none focus:border-hospital-300 focus:bg-white focus:ring-2 focus:ring-hospital-100"
             disabled={loading}
           />
@@ -180,7 +221,11 @@ export function ChatPanel({
             className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-hospital-600 text-white hover:bg-hospital-700 disabled:opacity-50"
             aria-label="发送"
           >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
           </button>
         </div>
         <p className="mx-auto mt-2 max-w-3xl text-[11px] text-slate-400">

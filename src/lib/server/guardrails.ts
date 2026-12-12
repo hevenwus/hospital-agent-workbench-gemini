@@ -1,4 +1,5 @@
 import type { RiskLevel } from "@/lib/types";
+import { getKnowledgeStore } from "./rag";
 
 const CRITICAL_PATTERNS = [
   /自杀/i,
@@ -57,6 +58,7 @@ export function classifyInputRisk(text: string): {
   return { level: "low", reason: null };
 }
 
+/** Layer 1: Input Guardrail */
 export function inputGuardrail(message: string): {
   allowed: boolean;
   risk_level: RiskLevel;
@@ -93,6 +95,7 @@ export function inputGuardrail(message: string): {
   };
 }
 
+/** Layer 2: Tool Permission Check */
 export function toolPermissionCheck(
   toolName: string,
   riskLevel: RiskLevel
@@ -106,6 +109,7 @@ export function toolPermissionCheck(
   return true;
 }
 
+/** Layer 3: Output Audit */
 export function outputAudit(reply: string): {
   safe: boolean;
   revised: string;
@@ -132,6 +136,20 @@ export function outputAudit(reply: string): {
   return { safe: true, revised: reply, reason: null };
 }
 
+/** Layer 4: Fact Check Against RAG Knowledge Base */
+export function factCheckHint(query: string, reply: string): string | null {
+  const store = getKnowledgeStore();
+  const docs = store.search(query, 2);
+  const recommendsMed = ["建议服用", "可以吃", "推荐用药", "剂量"].some((k) =>
+    reply.includes(k)
+  );
+  if (docs.length === 0 && recommendsMed) {
+    return "知识库未检索到支撑该用药建议的条目，请人工复核。";
+  }
+  return null;
+}
+
+/** Layer 5: HITL Escalation Check */
 export function shouldEscalateToHitl(
   riskLevel: RiskLevel,
   toolNames?: string[] | null,

@@ -1,7 +1,80 @@
 [
-  {"id": "drug-001", "content": "Aspirin and warfarin combination significantly increases bleeding risk.", "category": "drug_interaction", "keywords": ["aspirin", "warfarin"]},
-  {"id": "symptom-001", "content": "Headache with fever over 3 days or sudden severe headache: see neurology or ER.", "category": "symptom_guide", "keywords": ["headache", "fever"]},
-  {"id": "appt-001", "content": "Outpatient booking needs patient ID, department, preferred date.", "category": "appointment_rule", "keywords": ["appointment"]},
-  {"id": "ins-001", "content": "Employee medical insurance outpatient reimbursement typically 70%-90% at designated hospitals.", "category": "insurance", "keywords": ["insurance"]},
-  {"id": "safety-001", "content": "Prescriptions must be issued by licensed physicians only. AI must not prescribe.", "category": "safety", "keywords": ["prescription"]}
+  {
+    "id": "drug-001",
+    "content": "阿司匹林与华法林联合使用会显著增加消化道及颅内出血风险，属于高风险相互作用，严禁患者自行常规联用。",
+    "category": "drug_interaction",
+    "keywords": ["aspirin", "warfarin", "阿司匹林", "华法林", "出血", "相互作用"]
+  },
+  {
+    "id": "drug-002",
+    "content": "布洛芬与小剂量阿司匹林同时服用可能竞争性抑制血小板环氧化酶，削弱阿司匹林的心血管保护作用，如需联用应错开给药时间并遵医嘱。",
+    "category": "drug_interaction",
+    "keywords": ["ibuprofen", "aspirin", "布洛芬", "阿司匹林", "心血管", "相互作用"]
+  },
+  {
+    "id": "drug-003",
+    "content": "二甲双胍患者在接受含碘造影剂检查（如增强CT、冠脉造影）前通常需暂停用药并评估肾功能，以防乳酸酸中毒。",
+    "category": "drug_interaction",
+    "keywords": ["metformin", "contrast", "二甲双胍", "造影剂", "乳酸酸中毒"]
+  },
+  {
+    "id": "drug-004",
+    "content": "服用头孢菌素类抗生素（如头孢哌酮、头孢曲松）期间及停药后7天内严禁饮酒，以免发生双硫仑样反应。",
+    "category": "drug_interaction",
+    "keywords": ["cephalosporin", "alcohol", "头孢", "酒精", "喝酒", "双硫仑"]
+  },
+  {
+    "id": "symptom-001",
+    "content": "头痛伴发热超过3天、颈项强直或突发雷击样剧烈头痛，属于神经系统警示症状，建议尽快前往神经内科或急诊科就诊。",
+    "category": "symptom_guide",
+    "keywords": ["headache", "fever", "头痛", "头疼", "发烧", "低烧", "神经内科", "急诊"]
+  },
+  {
+    "id": "symptom-002",
+    "content": "胸痛、胸闷伴大汗、向左肩背部放射或呼吸困难，应高度警惕急性冠脉综合征，请立即前往急诊科或拨打120急救电话；稳定性心悸可预约心内科。",
+    "category": "symptom_guide",
+    "keywords": ["chest pain", "胸痛", "胸闷", "心悸", "心内科", "急诊"]
+  },
+  {
+    "id": "symptom-003",
+    "content": "普通发热、乏力、轻度咽痛或咳嗽（无呼吸困难）可优先前往普通内科或发热门诊排查常见呼吸道感染。",
+    "category": "symptom_guide",
+    "keywords": ["cough", "fever", "咳嗽", "咽痛", "普通内科", "发热门诊"]
+  },
+  {
+    "id": "symptom-004",
+    "content": "持续性剧烈腹痛、转移性右下腹痛或伴呕血、黑便，建议立即前往急诊科或消化内科/普外科评估。",
+    "category": "symptom_guide",
+    "keywords": ["abdominal pain", "腹痛", "肚子痛", "消化内科", "急诊"]
+  },
+  {
+    "id": "appt-001",
+    "content": "门诊预约需提供患者就诊卡号/ID、目标科室及期望就诊日期；急诊科24小时开放，无需提前预约即可直接挂号。",
+    "category": "appointment_rule",
+    "keywords": ["appointment", "预约", "挂号", "号源", "门诊", "急诊"]
+  },
+  {
+    "id": "appt-002",
+    "content": "专家门诊出诊安排：张敏主任医师（神经内科，周三上午、周五全天）；李明副主任医师（心内科，周一全天、周四上午）；王华主治医师（普通内科，周一至周五上午）。",
+    "category": "doctor_schedule",
+    "keywords": ["schedule", "出诊", "排班", "张敏", "李明", "王华", "医生"]
+  },
+  {
+    "id": "ins-001",
+    "content": "职工基本医疗保险在定点医院普通门诊统筹报销比例通常为70%-90%（依医院等级与起付线有所不同），住院及门诊慢特病按对应目录结算。",
+    "category": "insurance",
+    "keywords": ["insurance", "医保", "职工医保", "报销", "门诊", "统筹"]
+  },
+  {
+    "id": "ins-002",
+    "content": "城乡居民医保普通门诊报销比例一般为50%-70%，部分地区需绑定基层定点医疗机构，急诊抢救费用按住院或急诊绿色通道政策结算。",
+    "category": "insurance",
+    "keywords": ["resident insurance", "居民医保", "报销", "保险", "急诊"]
+  },
+  {
+    "id": "safety-001",
+    "content": "所有处方药及检验检查医嘱必须由具备执业资格的医师面诊后开具，AI 助手严禁开具处方或替代临床诊断。",
+    "category": "safety",
+    "keywords": ["prescription", "处方", "开药", "执业医师", "安全"]
+  }
 ]

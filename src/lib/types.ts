@@ -1,4 +1,4 @@
-/** Aligned with backend app/models/schemas.py */
+/** Aligned with backend schemas and 7-day workbench course */
 
 export type AgentType =
   | "supervisor"
@@ -13,6 +13,8 @@ export interface ToolCallInfo {
   name: string;
   args: Record<string, unknown>;
   result?: string | null;
+  duration_ms?: number;
+  status?: "ok" | "denied" | "error";
 }
 
 export interface ChatRequest {
@@ -20,6 +22,15 @@ export interface ChatRequest {
   session_id?: string | null;
   patient_id?: string | null;
   force_agent?: AgentType | null;
+}
+
+export interface GuardrailSummary {
+  input_risk: RiskLevel;
+  input_reason?: string | null;
+  output_safe: boolean;
+  output_reason?: string | null;
+  fact_check_hint?: string | null;
+  hitl_escalated: boolean;
 }
 
 export interface ChatResponse {
@@ -31,19 +42,25 @@ export interface ChatResponse {
   hitl_token?: string | null;
   tool_calls: ToolCallInfo[];
   latency_ms?: number | null;
+  guardrails?: GuardrailSummary;
+  trace_id?: string | null;
 }
 
 export interface HITLDecision {
   hitl_token: string;
   approved: boolean;
+  action?: "approve" | "reject" | "modify";
   doctor_id: string;
   note?: string | null;
 }
 
 export interface HITLResponse {
-  status: "approved" | "rejected" | "expired";
+  status: "approved" | "rejected" | "modified" | "expired";
   reply?: string | null;
   session_id: string;
+  agent_path?: string[];
+  requires_hitl?: boolean;
+  hitl_token?: string | null;
 }
 
 export interface HealthResponse {
@@ -51,6 +68,7 @@ export interface HealthResponse {
   version: string;
   env: string;
   tracing_enabled: boolean;
+  llm_configured?: boolean;
   timestamp: string;
 }
 
@@ -72,7 +90,9 @@ export interface ChatMessage {
   latency_ms?: number | null;
   requires_hitl?: boolean;
   hitl_token?: string | null;
-  hitl_status?: "pending" | "approved" | "rejected" | "expired";
+  hitl_status?: "pending" | "approved" | "rejected" | "modified" | "expired";
+  guardrails?: GuardrailSummary;
+  trace_id?: string | null;
   created_at: number;
 }
 
@@ -80,4 +100,68 @@ export interface SessionSummary {
   id: string;
   title: string;
   updated_at: number;
+}
+
+export interface TraceStep {
+  node: string;
+  detail: string;
+  timestamp: string;
+}
+
+export interface TraceRecord {
+  trace_id: string;
+  session_id: string;
+  user_message: string;
+  agent_path: string[];
+  risk_level: RiskLevel;
+  requires_hitl: boolean;
+  tool_calls: ToolCallInfo[];
+  guardrails: GuardrailSummary;
+  steps: TraceStep[];
+  latency_ms: number;
+  mode: "llm" | "rule_fallback";
+  created_at: string;
+}
+
+export interface EvalCaseResult {
+  case_id: string;
+  input: string;
+  tags: string[];
+  passed: boolean;
+  score: number;
+  latency_ms: number;
+  checks: {
+    agent_match: boolean;
+    tool_match: boolean;
+    risk_match: boolean;
+    blocked_match: boolean;
+    hitl_match: boolean;
+  };
+  actual: {
+    agent_path: string[];
+    tools: string[];
+    risk_level: RiskLevel;
+    blocked: boolean;
+    requires_hitl: boolean;
+  };
+  expected: {
+    agents: string[];
+    tools: string[];
+    risk?: RiskLevel;
+    blocked: boolean;
+    requires_hitl?: boolean;
+  };
+}
+
+export interface EvalReport {
+  run_at: string;
+  total: number;
+  passed: number;
+  pass_rate: number;
+  metrics: {
+    task_completion_rate: number;
+    tool_calling_accuracy: number;
+    guardrail_accuracy: number;
+  };
+  results: EvalCaseResult[];
 }

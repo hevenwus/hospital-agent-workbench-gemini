@@ -1,10 +1,12 @@
 import type {
   ChatRequest,
   ChatResponse,
+  EvalReport,
   HealthResponse,
   HITLDecision,
   HITLResponse,
   SessionHistory,
+  TraceRecord,
 } from "./types";
 
 function baseUrl() {
@@ -57,4 +59,12 @@ export function getSession(sessionId: string) {
   return request<SessionHistory>(
     `/api/v1/sessions/${encodeURIComponent(sessionId)}`
   );
+}
+
+export function runEval() {
+  return request<EvalReport>("/api/v1/eval", { method: "POST" });
+}
+
+export function getTraces() {
+  return request<{ traces: TraceRecord[]; mermaid: string }>("/api/v1/traces");
 }

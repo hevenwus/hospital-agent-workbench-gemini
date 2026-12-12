@@ -24,6 +24,7 @@ const AGENT_LABEL: Record<string, string> = {
   drug: "药品",
   final: "汇总",
   input_guardrail: "安全拦截",
+  hitl_modify: "医生修订",
 };
 
 export function agentLabel(name: string) {
