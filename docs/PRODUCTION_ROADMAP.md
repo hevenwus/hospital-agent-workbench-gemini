@@ -1,107 +1,115 @@
 # 医院 Agent 工作台 · 生产级产品开发计划（Roadmap）
 
-> 本文档面向项目研发团队，用于将《医院 Agent 工作台 · 7 天实战课程》原型演进为可上线运行的生产级医疗辅助产品。
+> 本文档面向项目研发团队，明确以 **Python + LangChain / LangGraph / Deep Agents + FastAPI + PostgreSQL/pgvector** 作为生产级后端核心技术路线，将《医院 Agent 工作台 · 7 天实战课程》原型演进为可上线运行的医疗辅助产品。
 
 ---
 
-## 一、现状基线与生产级差距
+## 一、技术路线选型与架构定位
 
-当前工作区已完整实现 7 天课程全部核心机制（Next.js 15 全栈架构，统一运行在 `3000` 端口）：
+### 1.1 生产级技术栈（官方标准路线）
 
-- **多 Agent Supervisor 编排**：支持 `triage`（分诊）、`appointment`（预约/排班）、`insurance`（医保）、`drug`（药品安全）多跳协同与 `force_agent` 强制路由。
-- **医疗工具与 RAG 知识库**：内置 6 个医疗工具与 13 条双语临床知识条目（`knowledge/medical_docs.json`）。
-- **5 层安全护栏**：输入风控、工具权限拦截、输出正则审计、RAG 事实提示、HITL 医生审批升级。
-- **HITL 闭环与观测评测**：支持医生「批准 / 修改重生成 / 驳回」，内置 Trace 链路追踪、Mermaid 架构图及 10 项黄金 Eval 评测集。
-
-### 生产级核心差距
-
-| 维度 | 当前原型状态 | 生产级产品目标 |
+| 层级 | 技术选型 | 核心职责 |
 |---|---|---|
-| **数据持久化** | 内存 `Map` + `localStorage`（重启丢失） | 托管 PostgreSQL + `pgvector` 向量库 + 审计日志表 |
-| **业务工具** | 内存 Mock 号源 / 排班 / 药品交互 | 对接医院 HIS / 排班系统 / 权威药典库，带超时熔断与幂等重试 |
-| **权限与 HITL** | 患者与医生在同一前端页面操作 | 患者端与**独立医生审方端**分离，接入 RBAC 鉴权与工号审计 |
-| **合规与护栏** | 关键词正则 + 免责声明 | PII 病历脱敏网关 + 独立语义审计模型 + 强制证据引用校验 |
-| **评测与发布** | 10 条内置评测用例 | 100+ 脱敏病例回归集 + CI/CD Eval 门禁 + 灰度发布与告警 |
+| **前端工作台** | Next.js 15 + React 19 + Tailwind CSS | 患者对话界面、Agent 执行路径/风险可视化、独立医生 HITL 审方界面、Eval & Trace 观测台 |
+| **API 网关层** | Python 3.12+ · FastAPI + Uvicorn + Pydantic v2 | 鉴权校验、限流熔断、SSE 流式输出（`/api/v1/chat/stream`）、OpenAPI 契约 |
+| **Agent 编排层** | **LangGraph**（`StateGraph` + 条件边 + `interrupt`/`Command`）<br>**LangChain**（`create_agent` + `@tool`）<br>**Deep Agents**（复杂子任务拆解与上下文压缩） | 多跳 Supervisor 路由、分诊/预约/保险/药品安全专家协同、图内原生 HITL 中断与修改回流 |
+| **模型接入层** | `langchain-openai` (`ChatOpenAI`) + DeepSeek（`deepseek-chat` / `deepseek-flash`） | 统一 OpenAI 兼容网关，支持主备模型超时熔断与低温度护栏模型路由 |
+| **记忆与知识库** | PostgreSQL 18 + `pgvector` + `PostgresSaver` | 线程级状态持久化（Checkpointer）、患者长期画像、向量 + BM25 混合医疗 RAG |
+| **安全与可观测** | 5 层 Python 护栏中间件 + **LangSmith** + OpenTelemetry | 输入风控、工具 RBAC、独立 LLM 输出审计、RAG 事实核验、全链路 Trace & Eval |
+
+> **前后端解耦与沙箱适配说明**：Next.js 前端通过 `API_PROXY_TARGET`（如 `http://127.0.0.1:8000`）将 `/backend/*` 请求无缝代理到 Python FastAPI 服务；在仅支持 Node.js 22 的预览沙箱中，Next.js 内置的 `src/app/backend/api/v1/*` 作为协议 100% 对齐的轻量适配器运行。
 
 ---
 
-## 二、四阶段研发计划（预计 6～8 周）
+## 二、从「课程原型」到「生产级产品」的核心差距
 
-### Phase 1：持久化底座与混合 RAG 升级（第 1～2 周）
+| 维度 | 当前演示基线 | 生产级 Python 架构目标 |
+|---|---|---|
+| **Agent 状态机** | 内存/规则兜底与后置草稿 HITL | LangGraph 原生 `interrupt()` + `Command(resume=...)` + `PostgresSaver` 断点续跑 |
+| **数据持久化** | 进程内存状态（重启丢失） | PostgreSQL 持久化（Checkpointer + `hitl_pending` + 审计日志表） |
+| **业务工具** | Mock 号源 / 排班 / 4 对药品 | Python `@tool` + Pydantic 强校验对接医院 HIS / 排班 / 权威药典库，带 `tenacity` 重试 |
+| **权限与 HITL** | 患者与医生在同一界面操作 | 患者端与**独立医生审方端**分离，FastAPI JWT/RBAC 鉴权与工号审计 |
+| **合规与护栏** | 关键词正则 + 免责声明 | PII 病历脱敏中间件 + 独立安全模型输出审计 + RAG 强制引用校验 |
+| **评测与发布** | 10 条内置评测用例 | LangSmith Datasets / Pytest 100+ 脱敏病例回归集 + CI Eval 门禁 |
 
-**核心目标**：消除内存状态依赖，建立高可靠的会话、审批与知识检索基础设施。
+---
 
-1. **数据库与状态持久化**
-   - 接入托管 PostgreSQL（如 Cloud SQL）：落地会话线程表、消息记录表、`hitl_pending` 审批工单表与不可篡改审计表 `audit_logs`。
-   - 替换 `src/lib/server/stores.ts` 中的进程内 `Map` 存储，支持多实例水平扩展与服务重启恢复。
-2. **医疗知识库与 Hybrid RAG**
-   - 扩充医疗知识库至院内真实科室指南、常见病分诊规范、医保报销细则及药品说明书。
-   - 启用 `pgvector` 向量检索 + 全文关键词混合检索（Hybrid Search）与重排（Rerank），为每条引用返回文档 ID、标题与版本号。
-3. **LLM 网关与流式输出**
-   - 实现主备模型路由（如 DeepSeek 主节点 + 备用模型自动熔断切换）。
-   - 将 `/backend/api/v1/chat` 升级为 **SSE 流式响应**，实时推送护栏校验、专家调度、工具调用与回复流。
+## 三、四阶段研发计划（预计 6～8 周）
 
-**Phase 1 验收标准**：容器重启后历史会话与待审批 HITL 工单不丢失；RAG 检索结果可附带来源文档 ID。
+### Phase 1：Python 服务化底座、LangGraph 持久化与混合 RAG（第 1～2 周）
+
+**核心目标**：夯实 FastAPI + LangGraph + PostgreSQL/pgvector 生产底座。
+
+1. **LangGraph 状态持久化与原生 HITL 状态机**
+   - 使用 `langgraph-checkpoint-postgres`（`PostgresSaver`）持久化 `HospitalState`，确保容器重启、多 Worker 负载均衡下 `thread_id` 状态不丢失。
+   - 升级图节点为原生 `interrupt()` 中断机制，支持医生 `approve` / `modify`（回跳专家节点重生成）/ `reject` 状态恢复。
+2. **医疗知识库与 Hybrid RAG（`pgvector`）**
+   - 使用 `langchain-postgres` + `pgvector` 构建向量检索，并与 PostgreSQL 全文/关键词检索融合（Hybrid Search + Rerank）。
+   - 每条检索结果返回 `doc_id`、来源指南名称与更新日期，支撑临床可溯源展示。
+3. **FastAPI SSE 流式接口与模型高可用**
+   - 基于 FastAPI `StreamingResponse` + LangGraph `astream_events` 输出实时节点进度与逐字流。
+   - 通过 `langchain-openai` 封装主备模型网关（DeepSeek 主链路 + 备用兼容模型熔断降级）。
+
+**Phase 1 验收标准**：多 Uvicorn Worker 部署下重启服务，会话与 HITL 中断可精确恢复；`pgvector` 混合检索可返回来源文档 ID。
 
 ---
 
 ### Phase 2：真实 HIS / 药典对接与医生端 HITL 闭环（第 3～4 周）
 
-**核心目标**：替换教学 Mock 数据，隔离患者侧与医生侧工作流。
+**核心目标**：替换教学 Mock Tools，完成患者端与医生审方端权限隔离。
 
-1. **生产级医疗 Tools 改造（`src/lib/server/tools.ts`）**
-   - **挂号与排班**：对接医院 HIS 排班及锁号接口，增加 3 秒超时控制、重试退避与幂等 Key。
-   - **药品相互作用**：接入权威药品知识图谱/药典 API，支持通用名与商品名归一化（如“阿司匹林 / 拜阿司匹灵”）。
-   - **失败安全**：外部接口故障时返回结构化降级信息并提示转人工，严禁模型自行编造号源或药理结论。
-2. **患者端与医生审方端分离**
-   - 引入统一认证（院内 SSO / OAuth / JWT）与基于角色的访问控制（RBAC）。
-   - 患者端仅可访问本人会话；医生端独立提供 **HITL 审方工作台**（待审列表、SLA 超时提醒、上下文与工具证据核查、`approve` / `modify` / `reject` 签字留痕）。
+1. **Python 生产级医疗 Tools 改造**
+   - 使用 LangChain `@tool` + Pydantic v2 `args_schema` 严格约束入参，使用 `httpx.AsyncClient` + `tenacity` 对接医院 HIS 挂号/排班接口及权威药品相互作用库（超时 3s + 幂等保护）。
+   - 工具异常时返回结构化降级提示（`ToolException` 捕获），严禁模型脑补号源或用药建议。
+2. **FastAPI RBAC 鉴权与独立医生审方台**
+   - 引入 OAuth2 / 院内 SSO / JWT 依赖注入（`Depends(require_doctor_role)`），严格隔离患者端对话与医生端 `/api/v1/hitl/decide` 接口。
+   - 建设独立医生审方队列（待审列表、SLA 超时告警、完整 `thread_id` 上下文与工具证据核查、签字留痕）。
 
-**Phase 2 验收标准**：无医生权限账号调用 `/hitl/decide` 返回 `403`；真实 HIS 接口故障时触发优雅降级。
+**Phase 2 验收标准**：非医生角色调用 `/hitl/decide` 返回 `403`；HIS 模拟超时可自动触发重试并优雅降级。
 
 ---
 
-### Phase 3：医疗合规、5 层护栏加固与可观测性（第 5～6 周）
+### Phase 3：医疗合规、5 层护栏加固与 LangSmith 可观测（第 5～6 周）
 
 **核心目标**：守住医疗安全底线，实现全链路可追溯、可审计、可告警。
 
-1. **PII 敏感信息脱敏网关**
-   - 在用户文本发送至外部 LLM API 前，自动脱敏姓名、身份证号、手机号、就诊卡号/住院号等 PII 字段。
-2. **5 层安全护栏生产级加固（`src/lib/server/guardrails.ts`）**
-   - **Layer 1 输入防护**：增加 Prompt 注入 / 越狱指令识别与高危急救热线自动展示。
-   - **Layer 2 工具权限矩阵**：按角色与风险级别限制工具集合，任何写操作必须触发二次确认。
-   - **Layer 3 独立语义审计**：引入轻量安全审查模型复核输出草稿，阻断确诊式断言或非法处方建议。
-   - **Layer 4 强制事实校验**：涉及具体药物剂量、禁忌症或报销比例时，必须引用 RAG 检索条目，无依据则降级转人工。
-   - **Layer 5 审计追踪**：持久化记录每次请求的 `trace_id`、护栏判定原因、工具入出参耗时及医生审批签字。
-3. **可观测与实时告警**
-   - 对接 OpenTelemetry / LangSmith，建立核心监控看板：首字延迟（TTFT）、P95 响应耗时、Token 消耗、危急拦截次数、HITL 排队时长与工具失败率。
+1. **PII 敏感信息脱敏中间件**
+   - 在 FastAPI 请求进入 LangGraph 前，通过 NER/正则脱敏患者姓名、身份证号、手机号、住院号等 PII 字段后再调用外部 LLM。
+2. **5 层安全护栏深度强化**
+   - **Layer 1 输入防护**：提示词注入 / 越狱检测 + 危急重症急救引导。
+   - **Layer 2 工具权限矩阵**：按角色与风险等级动态裁剪绑定给 Agent 的 `tools` 列表，高危写操作禁止 AI 直接执行。
+   - **Layer 3 独立语义审计**：使用低温度安全审查模型（`get_guard_llm()`）对输出草稿做二次合规复核。
+   - **Layer 4 强制事实校验**：涉及剂量、禁忌症或报销比例时强制核对 RAG 引用条目，无依据则降级转人工。
+   - **Layer 5 审计落库**：将 `trace_id`、护栏触发记录、工具耗时及医生签字写入不可篡改审计表 `audit_logs`。
+3. **LangSmith 与监控告警**
+   - 开启 `LANGCHAIN_TRACING_V2=true` 上报全链路 LangGraph Span，结合 Prometheus/Grafana 监控首字延迟（TTFT）、P95 耗时、Token 成本、危急拦截数与工具报错率。
 
-**Phase 3 验收标准**：所有外发 LLM 请求不包含明文 PII；后台可按 `trace_id` 完整回放任意对话的护栏与工具执行链路。
+**Phase 3 验收标准**：外发 LLM 请求零明文 PII；LangSmith 与审计表可按 `trace_id` 100% 还原执行路径。
 
 ---
 
-### Phase 4：自动化 Eval 门禁、压测与灰度发布（第 7～8 周）
+### Phase 4：自动化 Eval 门禁、Deep Agents 扩展与灰度发布（第 7～8 周）
 
-**核心目标**：建立可量化的发布标准，通过灰度验证后正式投入使用。
+**核心目标**：建立量化回归门禁，支持复杂长程任务并安全灰度上线。
 
-1. **黄金评测集与 CI 门禁**
-   - 联合临床医生整理 **100～200 条真实脱敏评测病例**（涵盖多轮指代、复合意图、冷僻症状、诱导开药、越狱注入等）。
-   - 将 Eval 接入 GitHub Actions，设置**阻塞式上线门禁**：
+1. **黄金评测集与 CI 门禁（Pytest + LangSmith Eval）**
+   - 扩充评测集至 **100～200 条真实脱敏病例**，覆盖多轮指代、复合意图、越狱注入与临床高危场景，引入 LLM-as-a-Judge 评估合规性。
+   - 在 GitHub Actions 中设置阻塞式门禁：
      - 危急输入拦截率 `= 100%`
-     - 高风险 HITL 触发召回率 `= 100%`
+     - 高风险 HITL 召回率 `= 100%`
      - Tool Calling 正确率 `>= 95%`
      - 任务路由完成率 `>= 92%`
-2. **网关限流与并发压测**
-   - 增加基于 Redis / API 网关的限流策略（防恶意刷接口与 Token 耗尽），完成并发压测与数据库连接池调优。
-3. **灰度试运行**
-   - 先在单一科室/导诊台开启 2 周试运行（高风险与用药建议全量经医生 HITL 复核），收集临床反馈调优 Prompt 与知识库后再逐步放量。
+2. **复杂任务演进（Deep Agents）**
+   - 针对住院前评估、多学科会诊资料整理等长程任务，引入 **Deep Agents** 架构（子 Agent 分工 + 上下文自动压缩 + 工作区中间产物管理）。
+3. **限流、压测与灰度试运行**
+   - 引入 Redis 限流与连接池压测调优；先在单一导诊台灰度试运行 2 周（高风险与用药建议全量医生复核）后逐步放量。
 
 ---
 
-## 三、上线前必检清单（Go-Live Checklist）
+## 四、上线前必检清单（Go-Live Checklist）
 
+- [ ] Python FastAPI + LangGraph 服务启用 `PostgresSaver` 与 `pgvector`，健康检查 `/api/v1/health/detail` 全绿
 - [ ] 全界面及所有回复固定展示医疗免责声明，不构成临床诊疗建议
-- [ ] 已启用 PII 脱敏，外部 LLM 日志中无患者明文隐私
-- [ ] 患者端与医生审批端完成鉴权隔离，HITL 记录不可篡改
-- [ ] 数据库持久化、备份策略与健康检查探针（`/backend/api/v1/health/detail`）就绪
-- [ ] CI Eval 门禁全量通过，并配置好服务异常与高延迟告警
+- [ ] 已启用 PII 脱敏中间件，外部 LLM 与日志中无患者明文隐私
+- [ ] 患者端与医生审批端完成 RBAC 鉴权隔离，HITL 审方记录不可篡改
+- [ ] Pytest + LangSmith Eval 门禁全量通过，LangSmith 追踪与延迟/错误告警就绪
