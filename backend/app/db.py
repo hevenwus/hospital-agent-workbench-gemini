@@ -84,6 +84,108 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_risk ON audit_logs (risk_level);
 """
 
 
+def _split_sql_statements(sql_text: str) -> list[str]:
+    """Split a .sql script into single statements.
+
+    The PostgreSQL extended/prepared protocol accepts exactly one command per
+    query, so schema scripts must be executed statement by statement. This
+    splitter is aware of line/block comments, quoted strings and dollar-quoted
+    bodies (used by PL/pgSQL functions), so ``;`` inside them is handled.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(sql_text)
+    dollar_tag: str | None = None
+
+    while i < n:
+        ch = sql_text[i]
+
+        if dollar_tag is not None:
+            if sql_text.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+
+        two = sql_text[i : i + 2]
+        if two == "--":
+            j = sql_text.find("\n", i)
+            i = n if j == -1 else j + 1
+            buf.append("\n")
+            continue
+        if two == "/*":
+            j = sql_text.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+            buf.append(" ")
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if sql_text[j] == quote:
+                    if j + 1 < n and sql_text[j + 1] == quote:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql_text[i:j])
+            i = j
+            continue
+
+        if ch == "$":
+            j = i + 1
+            while j < n and (sql_text[j].isalnum() or sql_text[j] == "_"):
+                j += 1
+            if j < n and sql_text[j] == "$":
+                dollar_tag = sql_text[i : j + 1]
+                buf.append(dollar_tag)
+                i = j + 1
+                continue
+
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _run_sql_script(conn: Any, sql_text: str, label: str) -> bool:
+    """Execute a multi-statement SQL script one statement at a time.
+
+    ``prepare=False`` forces the simple/extended protocol without a prepared
+    statement, which is what makes multi-statement scripts legal here.
+    """
+    statements = _split_sql_statements(sql_text)
+    failures: list[str] = []
+    for idx, stmt in enumerate(statements, 1):
+        preview = " ".join(stmt.split())[:120]
+        try:
+            conn.execute(stmt, prepare=False)
+        except Exception as e:
+            logger.error("%s: statement #%d failed: %s | %s", label, idx, e, preview)
+            failures.append(f"#{idx} {preview}")
+    if failures:
+        logger.error("%s: %d/%d statement(s) failed", label, len(failures), len(statements))
+        return False
+    logger.debug("%s: %d statement(s) executed", label, len(statements))
+    return True
+
+
 def _load_sql_file(filename: str) -> str | None:
     for candidate in (
         _SQL_DIR / filename,
@@ -126,6 +228,9 @@ def get_pool():
             kwargs={
                 "autocommit": True,
                 "row_factory": dict_row,
+                # Cached plans are unusable against multi-statement scripts;
+                # schema/seed scripts therefore run with prepare=False (see
+                # _run_sql_script).
                 "prepare_threshold": 0,
             },
             open=True,
@@ -136,6 +241,18 @@ def get_pool():
         _pool_failed = True
         logger.exception("Failed to create pool: %s", e)
         return None
+
+
+def close_pool() -> None:
+    """Close the pool explicitly (avoids PythonFinalizationError at shutdown)."""
+    global _pool
+    pool, _pool = _pool, None
+    if pool is not None:
+        try:
+            pool.close()
+            logger.info("PostgreSQL connection pool closed")
+        except Exception as e:  # pragma: no cover - best effort
+            logger.debug("close_pool: %s", e)
 
 
 @contextmanager
@@ -154,12 +271,13 @@ def init_schema() -> bool:
     sql_text = _load_sql_file("001_init_schema.sql") or SCHEMA_SQL
     try:
         with pool.connection() as conn:
-            conn.execute(sql_text)
-        logger.info("Schema ready (hitl_pending, medical_docs, chat_sessions, audit_logs)")
-        return True
+            ok = _run_sql_script(conn, sql_text, "init_schema(sql/001_init_schema.sql)")
     except Exception as e:
         logger.exception("init_schema failed: %s", e)
         return False
+    if ok:
+        logger.info("Schema ready (hitl_pending, medical_docs, chat_sessions, audit_logs)")
+    return ok
 
 
 def run_seed_sql() -> bool:
@@ -171,12 +289,13 @@ def run_seed_sql() -> bool:
         return False
     try:
         with pool.connection() as conn:
-            conn.execute(sql_text)
-        logger.info("Seeded medical_docs via sql/002_seed_medical_docs.sql")
-        return True
+            ok = _run_sql_script(conn, sql_text, "run_seed_sql(sql/002_seed_medical_docs.sql)")
     except Exception as e:
         logger.exception("run_seed_sql failed: %s", e)
         return False
+    if ok:
+        logger.info("Seeded medical_docs via sql/002_seed_medical_docs.sql")
+    return ok
 
 
 def upsert_chat_session(

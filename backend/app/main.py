@@ -80,6 +80,14 @@ async def startup():
     logger.info("LangGraph ready | checkpointer=%s", get_checkpointer_backend())
 
 
+@app.on_event("shutdown")
+async def shutdown():
+    from app.db import close_pool
+
+    close_pool()
+    logger.info("shutdown | db pool released")
+
+
 @app.get("/")
 async def root():
     return {

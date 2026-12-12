@@ -10,10 +10,14 @@ export function uid(prefix = "id") {
 }
 
 export function formatTime(ts: number) {
-  return new Date(ts).toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  // Deterministic HH:mm. Avoids toLocaleTimeString(), whose output depends on
+  // Node ICU data / server timezone and can differ between SSR and the browser.
+  if (!Number.isFinite(ts)) return "--:--";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
 }
 
 const AGENT_LABEL: Record<string, string> = {

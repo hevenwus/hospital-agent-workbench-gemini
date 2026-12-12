@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from app.agents.checkpointer import get_checkpointer, get_checkpointer_backend  # noqa: E402
-from app.db import init_schema, run_seed_sql  # noqa: E402
+from app.db import close_pool, init_schema, run_seed_sql  # noqa: E402
 
 
 def main() -> None:
@@ -31,6 +31,7 @@ def main() -> None:
         print(f"SQL seed (sql/002_seed_medical_docs.sql): {'ok' if seeded else 'skipped/failed'}")
     get_checkpointer()
     print(f"Checkpointer backend: {get_checkpointer_backend()}")
+    close_pool()
 
 
 if __name__ == "__main__":
