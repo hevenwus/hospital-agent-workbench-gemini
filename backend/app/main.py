@@ -1,0 +1,93 @@
+"""Hospital Agent Workbench FastAPI entrypoint."""
+from __future__ import annotations
+
+import logging
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+load_dotenv()
+
+from app.api.routes import router  # noqa: E402
+from app.config import get_settings  # noqa: E402
+
+settings = get_settings()
+
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("hospital-agent")
+
+app = FastAPI(
+    title="医院 Agent 工作台",
+    description=(
+        "多 Agent 医院工作台：分诊/预约/保险/药品 + 5 层护栏 + "
+        "LangGraph Supervisor + Postgres/pgvector + LangSmith + Eval"
+    ),
+    version="1.1.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"] if not settings.is_production else [],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(router, prefix="/api/v1", tags=["workbench"])
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled error on %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "内部服务错误，请稍后重试或联系运维。",
+            "path": str(request.url.path),
+        },
+    )
+
+
+@app.on_event("startup")
+async def startup():
+    logger.info(
+        "starting | env=%s | model=%s | tracing=%s",
+        settings.app_env,
+        settings.deepseek_model,
+        settings.langchain_tracing_v2,
+    )
+    if settings.postgres_ready:
+        try:
+            from app.db import init_schema
+
+            ok = init_schema()
+            logger.info("DB schema init: %s", "ok" if ok else "skipped/failed")
+        except Exception as e:
+            logger.warning("DB schema init error: %s", e)
+
+    from app.agents.checkpointer import get_checkpointer, get_checkpointer_backend
+    from app.agents.supervisor import get_hospital_graph
+
+    get_checkpointer()
+    get_hospital_graph()
+    logger.info("LangGraph ready | checkpointer=%s", get_checkpointer_backend())
+
+
+@app.get("/")
+async def root():
+    return {
+        "service": "医院 Agent 工作台",
+        "version": "1.1.0",
+        "docs": "/docs",
+        "health": "/api/v1/health",
+        "health_detail": "/api/v1/health/detail",
+        "eval": "/api/v1/eval",
+        "traces": "/api/v1/traces",
+    }

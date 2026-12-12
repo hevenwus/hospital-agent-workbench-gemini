@@ -1,0 +1,49 @@
+"""Seed knowledge/medical_docs.json into PostgreSQL medical_docs table."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from app.agents.embeddings import get_embeddings  # noqa: E402
+from app.db import db_conn, init_schema  # noqa: E402
+
+
+def main() -> None:
+    knowledge_path = Path(__file__).resolve().parents[2] / "knowledge" / "medical_docs.json"
+    docs = json.loads(knowledge_path.read_text(encoding="utf-8"))
+    if not init_schema():
+        print("PostgreSQL unavailable; skipping DB seed (keyword RAG reads JSON directly).")
+        return
+
+    emb = get_embeddings()
+    with db_conn() as conn:
+        for doc in docs:
+            vec_literal = None
+            if emb is not None:
+                vec = emb.embed_query(doc["content"])
+                vec_literal = "[" + ",".join(str(float(x)) for x in vec) + "]"
+            conn.execute(
+                """
+                INSERT INTO medical_docs (id, content, category, keywords, embedding)
+                VALUES (%s, %s, %s, %s, %s::vector)
+                ON CONFLICT (id) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    category = EXCLUDED.category,
+                    keywords = EXCLUDED.keywords,
+                    embedding = COALESCE(EXCLUDED.embedding, medical_docs.embedding),
+                    updated_at = NOW()
+                """,
+                (doc["id"], doc["content"], doc.get("category"), doc.get("keywords") or [], vec_literal),
+            )
+    print(f"Seeded {len(docs)} medical knowledge docs into PostgreSQL.")
+
+
+if __name__ == "__main__":
+    main()

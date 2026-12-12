@@ -1,0 +1,1 @@
+"""Hospital multi-agent package."""
