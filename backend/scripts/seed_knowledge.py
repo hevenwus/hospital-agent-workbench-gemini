@@ -1,4 +1,4 @@
-"""Seed knowledge/medical_docs.json into PostgreSQL medical_docs table."""
+"""Seed knowledge/medical_docs.json into PostgreSQL medical_docs table with source, version, and embeddings."""
 from __future__ import annotations
 
 import json
@@ -31,18 +31,28 @@ def main() -> None:
                 vec_literal = "[" + ",".join(str(float(x)) for x in vec) + "]"
             conn.execute(
                 """
-                INSERT INTO medical_docs (id, content, category, keywords, embedding)
-                VALUES (%s, %s, %s, %s, %s::vector)
+                INSERT INTO medical_docs (id, content, category, keywords, source, version, embedding)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
                 ON CONFLICT (id) DO UPDATE SET
                     content = EXCLUDED.content,
                     category = EXCLUDED.category,
                     keywords = EXCLUDED.keywords,
+                    source = EXCLUDED.source,
+                    version = EXCLUDED.version,
                     embedding = COALESCE(EXCLUDED.embedding, medical_docs.embedding),
                     updated_at = NOW()
                 """,
-                (doc["id"], doc["content"], doc.get("category"), doc.get("keywords") or [], vec_literal),
+                (
+                    doc["id"],
+                    doc["content"],
+                    doc.get("category") or "general",
+                    doc.get("keywords") or [],
+                    doc.get("source") or "院内临床知识库",
+                    doc.get("version") or "2026.1",
+                    vec_literal,
+                ),
             )
-    print(f"Seeded {len(docs)} medical knowledge docs into PostgreSQL.")
+    print(f"Seeded {len(docs)} medical knowledge docs (with source/version) into PostgreSQL.")
 
 
 if __name__ == "__main__":

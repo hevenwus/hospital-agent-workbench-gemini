@@ -1,11 +1,13 @@
-"""HTTP routes for FastAPI backend."""
+"""HTTP routes for FastAPI backend (with SSE streaming, DB session index, and HITL queue)."""
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 
 from app import hitl_store
 from app.agents.checkpointer import get_checkpointer_backend
@@ -15,12 +17,16 @@ from app.agents.supervisor import (
     get_hospital_graph,
     get_mermaid_graph,
     run_hospital_agent,
+    stream_hospital_agent,
 )
 from app.agents.traces import add_trace, list_traces
 from app.config import get_settings
+from app.db import list_chat_sessions, upsert_chat_session
 from app.models.schemas import (
     ChatRequest,
     ChatResponse,
+    ChatSessionSummary,
+    ChatSessionsResponse,
     EvalReport,
     HealthResponse,
     HITLDecision,
@@ -33,12 +39,68 @@ from app.models.schemas import (
 router = APIRouter()
 
 
+def _persist_chat_outcome(
+    *,
+    req: ChatRequest,
+    session_id: str,
+    result: dict,
+    latency_ms: int,
+    trace_id: str,
+) -> ChatResponse:
+    if result.get("requires_hitl") and result.get("hitl_token"):
+        hitl_store.save_pending(
+            token=result["hitl_token"],
+            session_id=session_id,
+            message=req.message,
+            draft_reply=result["reply"],
+            agent_path=result.get("agent_path") or [],
+            risk_level=result.get("risk_level", "high"),
+        )
+
+    upsert_chat_session(
+        session_id=session_id,
+        title=req.message[:22],
+        patient_id=req.patient_id,
+        last_risk=str(result.get("risk_level", "low")),
+    )
+
+    add_trace(
+        TraceRecord(
+            trace_id=trace_id,
+            session_id=session_id,
+            user_message=req.message,
+            agent_path=result.get("agent_path") or [],
+            risk_level=RiskLevel(result.get("risk_level", "low")),
+            requires_hitl=bool(result.get("requires_hitl")),
+            tool_calls=result.get("tool_calls") or [],
+            guardrails=result["guardrails"],
+            steps=result.get("steps") or [],
+            latency_ms=latency_ms,
+            mode=result.get("mode", "rule_fallback"),
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+    )
+
+    return ChatResponse(
+        reply=result["reply"],
+        session_id=session_id,
+        agent_path=result.get("agent_path") or [],
+        risk_level=RiskLevel(result.get("risk_level", "low")),
+        requires_hitl=bool(result.get("requires_hitl")),
+        hitl_token=result.get("hitl_token"),
+        tool_calls=result.get("tool_calls") or [],
+        latency_ms=latency_ms,
+        guardrails=result.get("guardrails"),
+        trace_id=trace_id,
+    )
+
+
 @router.get("/health", response_model=HealthResponse)
 async def health():
     settings = get_settings()
     return HealthResponse(
         status="healthy",
-        version="1.1.0",
+        version="1.2.0",
         env=settings.app_env,
         tracing_enabled=bool(settings.langchain_tracing_v2),
         llm_configured=settings.llm_configured,
@@ -57,6 +119,7 @@ async def health_detail():
         "use_postgres_checkpointer": settings.use_postgres_checkpointer,
         "use_pgvector_rag": settings.use_pgvector_rag,
         "llm_configured": settings.llm_configured,
+        "fallback_llm_configured": settings.fallback_llm_configured,
         "rag_backend": store.backend,
         "rag_docs_count": store.doc_count,
         "traces_count": len(list_traces(50)),
@@ -88,46 +151,67 @@ async def chat(req: ChatRequest):
 
     latency = int((time.perf_counter() - t0) * 1000)
     trace_id = f"tr-{uuid.uuid4().hex[:12]}"
-
-    if result.get("requires_hitl") and result.get("hitl_token"):
-        hitl_store.save_pending(
-            token=result["hitl_token"],
-            session_id=session_id,
-            message=req.message,
-            draft_reply=result["reply"],
-            agent_path=result.get("agent_path") or [],
-            risk_level=result.get("risk_level", "high"),
-        )
-
-    add_trace(
-        TraceRecord(
-            trace_id=trace_id,
-            session_id=session_id,
-            user_message=req.message,
-            agent_path=result.get("agent_path") or [],
-            risk_level=RiskLevel(result.get("risk_level", "low")),
-            requires_hitl=bool(result.get("requires_hitl")),
-            tool_calls=result.get("tool_calls") or [],
-            guardrails=result["guardrails"],
-            steps=result.get("steps") or [],
-            latency_ms=latency,
-            mode=result.get("mode", "rule_fallback"),
-            created_at=datetime.now(timezone.utc).isoformat(),
-        )
-    )
-
-    return ChatResponse(
-        reply=result["reply"],
+    return _persist_chat_outcome(
+        req=req,
         session_id=session_id,
-        agent_path=result.get("agent_path") or [],
-        risk_level=RiskLevel(result.get("risk_level", "low")),
-        requires_hitl=bool(result.get("requires_hitl")),
-        hitl_token=result.get("hitl_token"),
-        tool_calls=result.get("tool_calls") or [],
+        result=result,
         latency_ms=latency,
-        guardrails=result.get("guardrails"),
         trace_id=trace_id,
     )
+
+
+@router.post("/chat/stream")
+async def chat_stream(req: ChatRequest):
+    settings = get_settings()
+    if len(req.message) > settings.max_message_length:
+        raise HTTPException(status_code=400, detail="消息过长")
+
+    session_id = req.session_id or str(uuid.uuid4())
+    force = req.force_agent.value if req.force_agent else None
+
+    def event_generator():
+        t0 = time.perf_counter()
+        trace_id = f"tr-{uuid.uuid4().hex[:12]}"
+        try:
+            for item in stream_hospital_agent(
+                message=req.message,
+                session_id=session_id,
+                force_agent=force,
+            ):
+                ev = item["event"]
+                data = item["data"]
+                if ev == "final":
+                    latency = int((time.perf_counter() - t0) * 1000)
+                    resp = _persist_chat_outcome(
+                        req=req,
+                        session_id=session_id,
+                        result=data,
+                        latency_ms=latency,
+                        trace_id=trace_id,
+                    )
+                    payload = resp.model_dump(mode="json")
+                    yield f"event: final\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                else:
+                    yield f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'trace_id': trace_id})}\n\n"
+        except Exception as e:
+            err = {"error": str(e), "session_id": session_id}
+            yield f"event: error\ndata: {json.dumps(err, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/hitl/pending")
+async def get_hitl_pending():
+    return {"items": hitl_store.list_pending(50)}
 
 
 @router.post("/hitl/decide", response_model=HITLResponse)
@@ -208,6 +292,38 @@ async def hitl_decide(decision: HITLDecision):
         + "）",
         session_id=pending["session_id"],
     )
+
+
+@router.get("/sessions", response_model=ChatSessionsResponse)
+async def get_sessions():
+    rows = list_chat_sessions(50)
+    if rows:
+        return ChatSessionsResponse(
+            sessions=[
+                ChatSessionSummary(
+                    session_id=r["session_id"],
+                    title=r["title"],
+                    patient_id=r.get("patient_id"),
+                    last_risk=RiskLevel(r.get("last_risk") or "low"),
+                    created_at=r.get("created_at"),
+                    updated_at=r.get("updated_at"),
+                )
+                for r in rows
+            ]
+        )
+
+    # Fallback: derive recent sessions from trace buffer if PostgreSQL isn't active
+    seen: dict[str, ChatSessionSummary] = {}
+    for tr in list_traces(50):
+        if tr.session_id not in seen:
+            seen[tr.session_id] = ChatSessionSummary(
+                session_id=tr.session_id,
+                title=tr.user_message[:22] or "新会话",
+                last_risk=tr.risk_level,
+                created_at=tr.created_at,
+                updated_at=tr.created_at,
+            )
+    return ChatSessionsResponse(sessions=list(seen.values()))
 
 
 @router.get("/sessions/{session_id}", response_model=SessionHistory)

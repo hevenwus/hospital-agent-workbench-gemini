@@ -6,7 +6,7 @@ import { ChatPanel } from "@/components/ChatPanel";
 import { HealthStatus } from "@/components/HealthStatus";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { WorkbenchToolsModal } from "@/components/WorkbenchToolsModal";
-import { getSession } from "@/lib/api";
+import { getSession, listSessions } from "@/lib/api";
 import type { ChatMessage, SessionSummary } from "@/lib/types";
 import { uid } from "@/lib/utils";
 
@@ -24,18 +24,49 @@ export default function HomePage() {
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as {
-        sessions?: SessionSummary[];
-        store?: Store;
-        activeId?: string | null;
-      };
-      if (Array.isArray(parsed.sessions)) setSessions(parsed.sessions);
-      if (parsed.store && typeof parsed.store === "object") setStore(parsed.store);
-      if (parsed.activeId) setActiveId(parsed.activeId);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          sessions?: SessionSummary[];
+          store?: Store;
+          activeId?: string | null;
+        };
+        if (Array.isArray(parsed.sessions)) setSessions(parsed.sessions);
+        if (parsed.store && typeof parsed.store === "object") setStore(parsed.store);
+        if (parsed.activeId) setActiveId(parsed.activeId);
+      }
     } catch {
       /* ignore corrupt localStorage */
     }
+
+    let cancelled = false;
+    listSessions()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.sessions) || res.sessions.length === 0) {
+          return;
+        }
+        setSessions((prev) => {
+          const map = new Map<string, SessionSummary>();
+          for (const s of prev) map.set(s.id, s);
+          for (const remote of res.sessions) {
+            const ts = remote.updated_at ? Date.parse(remote.updated_at) || Date.now() : Date.now();
+            if (!map.has(remote.session_id)) {
+              map.set(remote.session_id, {
+                id: remote.session_id,
+                title: remote.title || "历史会话",
+                updated_at: ts,
+              });
+            }
+          }
+          return Array.from(map.values()).sort((a, b) => b.updated_at - a.updated_at);
+        });
+      })
+      .catch(() => {
+        /* backend may not have persisted sessions yet */
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {

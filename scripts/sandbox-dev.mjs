@@ -60,7 +60,15 @@ function searchKnowledge(query, topK = 3) {
     if (score > 0) scored.push({ doc, score });
   }
   scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, topK).map((x) => `- [${x.doc.id}] ${x.doc.content}`).join("\n") || "（知识库暂无直接匹配条目，请谨慎回答并建议就医）";
+  return (
+    scored
+      .slice(0, topK)
+      .map(
+        (x) =>
+          `- [${x.doc.id} | ${x.doc.source || "院内临床知识库"} v${x.doc.version || "2026.1"}] ${x.doc.content}`
+      )
+      .join("\n") || "（知识库暂无直接匹配条目，请谨慎回答并建议就医）"
+  );
 }
 
 const SLOTS = {
@@ -87,6 +95,7 @@ const DRUG_PAIRS = [
 
 const hitlMap = new Map();
 const sessionMap = new Map();
+const sessionMetaMap = new Map();
 const traces = [];
 
 const MERMAID = `flowchart TD
@@ -282,10 +291,10 @@ function startPreviewBackend() {
     if (req.method === "GET" && p === "/api/v1/health") {
       return sendJson(res, 200, {
         status: "healthy",
-        version: "1.1.0",
+        version: "1.2.0",
         env: process.env.APP_ENV || "development",
         tracing_enabled: process.env.LANGCHAIN_TRACING_V2 === "true",
-        llm_configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim()),
+        llm_configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim() || process.env.FALLBACK_LLM_API_KEY?.trim()),
         timestamp: new Date().toISOString(),
       });
     }
@@ -309,13 +318,21 @@ function startPreviewBackend() {
       const t0 = Date.now();
       const out = runAgent(message, sessionId, body.force_agent || null, history);
       const latency = Date.now() - t0;
+      const traceId = `tr-${crypto.randomBytes(6).toString("hex")}`;
       if (out.requires_hitl && out.hitl_token) {
-        hitlMap.set(out.hitl_token, { session_id: sessionId, message, draft_reply: out.reply });
+        hitlMap.set(out.hitl_token, { token: out.hitl_token, session_id: sessionId, message, draft_reply: out.reply, risk_level: out.risk_level, created_at: new Date().toISOString(), status: "pending" });
       }
       history.push({ type: "human", content: message }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
+      if (!sessionMetaMap.has(sessionId)) {
+        sessionMetaMap.set(sessionId, { session_id: sessionId, title: message.slice(0, 22), patient_id: body.patient_id || null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+      } else {
+        const meta = sessionMetaMap.get(sessionId);
+        meta.last_risk = out.risk_level;
+        meta.updated_at = new Date().toISOString();
+      }
       traces.unshift({
-        trace_id: `tr-${crypto.randomBytes(6).toString("hex")}`,
+        trace_id: traceId,
         session_id: sessionId,
         user_message: message,
         ...out,
@@ -323,7 +340,63 @@ function startPreviewBackend() {
         created_at: new Date().toISOString(),
       });
       if (traces.length > 50) traces.length = 50;
-      return sendJson(res, 200, { ...out, latency_ms: latency });
+      return sendJson(res, 200, { ...out, latency_ms: latency, trace_id: traceId });
+    }
+
+    if (req.method === "POST" && p === "/api/v1/chat/stream") {
+      const body = await readJson(req);
+      const message = String(body.message || "").trim();
+      if (!message) return sendJson(res, 400, { detail: "消息不能为空" });
+      const sessionId = body.session_id || crypto.randomUUID();
+      const history = sessionMap.get(sessionId) || [];
+      const t0 = Date.now();
+      const out = runAgent(message, sessionId, body.force_agent || null, history);
+      const latency = Date.now() - t0;
+      const traceId = `tr-${crypto.randomBytes(6).toString("hex")}`;
+
+      if (out.requires_hitl && out.hitl_token) {
+        hitlMap.set(out.hitl_token, { token: out.hitl_token, session_id: sessionId, message, draft_reply: out.reply, risk_level: out.risk_level, created_at: new Date().toISOString(), status: "pending" });
+      }
+      history.push({ type: "human", content: message }, { type: "ai", content: out.reply });
+      sessionMap.set(sessionId, history);
+      if (!sessionMetaMap.has(sessionId)) {
+        sessionMetaMap.set(sessionId, { session_id: sessionId, title: message.slice(0, 22), patient_id: body.patient_id || null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+      } else {
+        const meta = sessionMetaMap.get(sessionId);
+        meta.last_risk = out.risk_level;
+        meta.updated_at = new Date().toISOString();
+      }
+      traces.unshift({
+        trace_id: traceId,
+        session_id: sessionId,
+        user_message: message,
+        ...out,
+        latency_ms: latency,
+        created_at: new Date().toISOString(),
+      });
+      if (traces.length > 50) traces.length = 50;
+
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      const emit = (ev, data) => {
+        res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      emit("stage", { node: "input_guardrail", label: "输入护栏安全校验…" });
+      emit("stage", { node: "supervisor", label: "Supervisor 正在识别意图并调度专家…" });
+      for (const tc of out.tool_calls || []) {
+        emit("tool_call", tc);
+      }
+      emit("stage", { node: "final", label: "5层输出安全审计与 HITL 风险复核…" });
+      emit("final", { ...out, latency_ms: latency, trace_id: traceId });
+      emit("done", { session_id: sessionId, trace_id: traceId });
+      return res.end();
+    }
+
+    if (req.method === "GET" && p === "/api/v1/hitl/pending") {
+      return sendJson(res, 200, { items: Array.from(hitlMap.values()) });
     }
 
     if (req.method === "POST" && p === "/api/v1/hitl/decide") {
@@ -342,6 +415,11 @@ function startPreviewBackend() {
         return sendJson(res, 200, { status: "rejected", reply: `医生（${body.doctor_id}）已拒绝该请求。${body.note ? ` 备注：${body.note}` : ""}`, session_id: pending.session_id });
       }
       return sendJson(res, 200, { status: "approved", reply: `${pending.draft_reply}\n\n（已由医生 ${body.doctor_id} 确认${body.note ? `：${body.note}` : ""}）`, session_id: pending.session_id });
+    }
+
+    if (req.method === "GET" && p === "/api/v1/sessions") {
+      const list = Array.from(sessionMetaMap.values()).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+      return sendJson(res, 200, { sessions: list });
     }
 
     if (req.method === "GET" && p.startsWith("/api/v1/sessions/")) {

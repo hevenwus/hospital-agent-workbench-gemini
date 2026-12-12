@@ -1,4 +1,4 @@
-"""Medical knowledge RAG: pgvector first, bilingual keyword + synonym fallback."""
+"""Medical knowledge Hybrid RAG: pgvector HNSW + PostgreSQL keyword GIN, with JSON fallback."""
 from __future__ import annotations
 
 import json
@@ -38,6 +38,28 @@ def _resolve_knowledge_path() -> Path | None:
         if p.exists():
             return p
     return None
+
+
+def _expand_query_terms(query: str) -> list[str]:
+    q = query.lower().strip()
+    terms: list[str] = [t for t in q.split() if t]
+    for en_key, zh_list in _SYNONYM_MAP.items():
+        if en_key in q:
+            terms.extend(zh_list)
+        if any(z.lower() in q for z in zh_list):
+            terms.append(en_key)
+            terms.extend(zh_list)
+    if q and q not in terms:
+        terms.append(q)
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    unique: list[str] = []
+    for t in terms:
+        tl = t.lower()
+        if tl not in seen:
+            seen.add(tl)
+            unique.append(t)
+    return unique
 
 
 class KeywordKnowledgeStore:
@@ -84,8 +106,10 @@ class KeywordKnowledgeStore:
                     metadata={
                         "id": doc.get("id"),
                         "category": doc.get("category"),
+                        "source": doc.get("source") or "院内临床知识库",
+                        "version": doc.get("version") or "2026.1",
                         "score": score,
-                        "source": "keyword",
+                        "rag_backend": "keyword",
                     },
                 )
             )
@@ -93,10 +117,16 @@ class KeywordKnowledgeStore:
 
 
 class PgvectorKnowledgeStore:
+    """Hybrid search combining pgvector cosine similarity + PostgreSQL keyword/GIN matching."""
+
     def search(self, query: str, top_k: int = 3) -> list[Document]:
         from app.db import db_conn
 
-        docs: list[Document] = []
+        merged: dict[str, dict[str, Any]] = {}
+        terms = _expand_query_terms(query)
+        has_vector = False
+
+        # 1. Semantic vector search (pgvector HNSW cosine distance)
         try:
             from app.agents.embeddings import get_embeddings
 
@@ -105,80 +135,99 @@ class PgvectorKnowledgeStore:
                 vector = emb.embed_query(query)
                 vec_literal = "[" + ",".join(str(float(x)) for x in vector) + "]"
                 with db_conn() as conn:
-                    rows = conn.execute(
+                    vec_rows = conn.execute(
                         """
-                        SELECT id, content, category, keywords,
-                               1 - (embedding <=> %s::vector) AS score
+                        SELECT id, content, category, keywords, source, version,
+                               1 - (embedding <=> %s::vector) AS vec_score
                         FROM medical_docs
                         WHERE embedding IS NOT NULL
                         ORDER BY embedding <=> %s::vector
                         LIMIT %s
                         """,
-                        (vec_literal, vec_literal, top_k),
+                        (vec_literal, vec_literal, max(top_k * 2, 6)),
                     ).fetchall()
-                for row in rows or []:
-                    docs.append(
-                        Document(
-                            page_content=row["content"],
-                            metadata={
-                                "id": row["id"],
-                                "category": row.get("category"),
-                                "score": float(row.get("score") or 0),
-                                "source": "pgvector",
-                            },
-                        )
-                    )
-                if docs:
-                    return docs
+                for rank, row in enumerate(vec_rows or []):
+                    has_vector = True
+                    doc_id = row["id"]
+                    vec_score = max(0.0, float(row.get("vec_score") or 0.0))
+                    rrf = 1.0 / (60.0 + rank + 1)
+                    merged[doc_id] = {
+                        "row": row,
+                        "score": vec_score * 0.7 + rrf * 10.0,
+                    }
         except Exception as e:
             logger.debug("pgvector search skip: %s", e)
 
+        # 2. PostgreSQL keyword / GIN lexical search
         try:
             with db_conn() as conn:
-                rows = conn.execute(
+                kw_rows = conn.execute(
                     """
-                    SELECT id, content, category, keywords
+                    SELECT id, content, category, keywords, source, version
                     FROM medical_docs
-                    WHERE content ILIKE %s
-                       OR category ILIKE %s
-                       OR EXISTS (
-                            SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s
-                       )
+                    WHERE content ILIKE ANY(%s)
+                       OR category ILIKE ANY(%s)
+                       OR keywords && %s::text[]
                     LIMIT %s
                     """,
-                    (f"%{query}%", f"%{query}%", f"%{query}%", top_k * 3),
+                    (
+                        [f"%{t}%" for t in terms],
+                        [f"%{t}%" for t in terms],
+                        [t.lower() for t in terms] + terms,
+                        max(top_k * 3, 10),
+                    ),
                 ).fetchall()
-            q = query.lower()
-            ranked: list[tuple[float, dict[str, Any]]] = []
-            for row in rows or []:
-                score = 0.0
-                content = (row.get("content") or "").lower()
+
+            q_low = query.lower()
+            kw_scored: list[tuple[float, dict[str, Any]]] = []
+            for row in kw_rows or []:
+                kw_score = 0.0
+                content_low = (row.get("content") or "").lower()
                 for kw in row.get("keywords") or []:
-                    if str(kw).lower() in q:
-                        score += 2.0
-                for token in q.split():
-                    if token and token in content:
-                        score += 0.5
-                if score == 0 and row:
-                    score = 0.1
-                ranked.append((score, row))
-            ranked.sort(key=lambda x: x[0], reverse=True)
-            for score, row in ranked[:top_k]:
-                docs.append(
-                    Document(
-                        page_content=row["content"],
-                        metadata={
-                            "id": row["id"],
-                            "category": row.get("category"),
-                            "score": score,
-                            "source": "postgres-keyword",
-                        },
-                    )
-                )
+                    kw_l = str(kw).lower()
+                    if kw_l in q_low:
+                        kw_score += 2.0
+                    for syn in _SYNONYM_MAP.get(kw_l, []):
+                        if syn.lower() in q_low:
+                            kw_score += 2.0
+                for t in terms:
+                    if t.lower() in content_low:
+                        kw_score += 0.5
+                if kw_score == 0.0:
+                    kw_score = 0.2
+                kw_scored.append((kw_score, row))
+
+            kw_scored.sort(key=lambda x: x[0], reverse=True)
+            for rank, (kw_score, row) in enumerate(kw_scored):
+                doc_id = row["id"]
+                rrf = 1.0 / (60.0 + rank + 1)
+                norm_kw = min(kw_score / 6.0, 1.0) * 0.3 + rrf * 10.0
+                if doc_id in merged:
+                    merged[doc_id]["score"] += norm_kw
+                else:
+                    merged[doc_id] = {"row": row, "score": norm_kw}
         except Exception as e:
             logger.warning("Postgres keyword search failed: %s", e)
 
-        return docs
+        if not merged:
+            return []
+
+        ranked = sorted(merged.values(), key=lambda x: x["score"], reverse=True)[:top_k]
+        backend_label = "pgvector-hybrid" if has_vector else "postgres-keyword"
+        return [
+            Document(
+                page_content=item["row"]["content"],
+                metadata={
+                    "id": item["row"]["id"],
+                    "category": item["row"].get("category"),
+                    "source": item["row"].get("source") or "院内临床知识库",
+                    "version": item["row"].get("version") or "2026.1",
+                    "score": round(float(item["score"]), 4),
+                    "rag_backend": backend_label,
+                },
+            )
+            for item in ranked
+        ]
 
 
 class MedicalKnowledgeStore:
@@ -193,7 +242,7 @@ class MedicalKnowledgeStore:
             try:
                 docs = self._pg.search(query, top_k=top_k)
                 if docs:
-                    self._backend = docs[0].metadata.get("source", "postgres")
+                    self._backend = docs[0].metadata.get("rag_backend", "postgres")
                     return docs
             except Exception as e:
                 logger.warning("pg RAG failed, keyword fallback: %s", e)
@@ -205,9 +254,13 @@ class MedicalKnowledgeStore:
         docs = self.search(query, top_k=top_k)
         if not docs:
             return "（知识库暂无直接匹配条目，请谨慎回答并建议就医）"
-        return "\n".join(
-            f"- [{d.metadata.get('id', 'doc')}] {d.page_content}" for d in docs
-        )
+        lines: list[str] = []
+        for d in docs:
+            doc_id = d.metadata.get("id", "doc")
+            source = d.metadata.get("source") or "院内临床知识库"
+            version = d.metadata.get("version") or "2026.1"
+            lines.append(f"- [{doc_id} | {source} v{version}] {d.page_content}")
+        return "\n".join(lines)
 
     @property
     def backend(self) -> str:

@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     deepseek_base_url: str = Field("https://api.deepseek.com", alias="DEEPSEEK_BASE_URL")
     deepseek_model: str = Field("deepseek-chat", alias="DEEPSEEK_MODEL")
 
+    fallback_llm_api_key: str | None = Field(None, alias="FALLBACK_LLM_API_KEY")
+    fallback_llm_base_url: str | None = Field(None, alias="FALLBACK_LLM_BASE_URL")
+    fallback_llm_model: str | None = Field(None, alias="FALLBACK_LLM_MODEL")
+
     langchain_tracing_v2: bool = Field(False, alias="LANGCHAIN_TRACING_V2")
     langchain_api_key: str | None = Field(None, alias="LANGCHAIN_API_KEY")
     langchain_project: str = Field("hospital-agent-workbench", alias="LANGCHAIN_PROJECT")
@@ -54,7 +58,19 @@ class Settings(BaseSettings):
 
     @property
     def llm_configured(self) -> bool:
-        return bool(self.deepseek_api_key and self.deepseek_api_key.strip())
+        return bool(
+            (self.deepseek_api_key and self.deepseek_api_key.strip())
+            or self.fallback_llm_configured
+        )
+
+    @property
+    def fallback_llm_configured(self) -> bool:
+        return bool(
+            self.fallback_llm_api_key
+            and self.fallback_llm_api_key.strip()
+            and self.fallback_llm_base_url
+            and self.fallback_llm_model
+        )
 
 
 @lru_cache

@@ -95,6 +95,19 @@ class SessionHistory(BaseModel):
     created_at: datetime | None = None
 
 
+class ChatSessionSummary(BaseModel):
+    session_id: str
+    title: str
+    patient_id: str | None = None
+    last_risk: RiskLevel = RiskLevel.LOW
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class ChatSessionsResponse(BaseModel):
+    sessions: list[ChatSessionSummary] = Field(default_factory=list)
+
+
 class TraceStep(BaseModel):
     node: str
     detail: str

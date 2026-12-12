@@ -78,6 +78,22 @@ export interface SessionHistory {
   created_at?: string | null;
 }
 
+export interface RemoteSessionSummary {
+  session_id: string;
+  title: string;
+  patient_id?: string | null;
+  last_risk: RiskLevel;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export type ChatStreamEvent =
+  | { event: "stage"; data: { node: string; label: string; next_agent?: string | null } }
+  | { event: "tool_call"; data: ToolCallInfo }
+  | { event: "final"; data: ChatResponse }
+  | { event: "done"; data: { session_id: string; trace_id?: string } }
+  | { event: "error"; data: { error: string; session_id?: string } };
+
 export type Role = "user" | "assistant" | "system";
 
 export interface ChatMessage {

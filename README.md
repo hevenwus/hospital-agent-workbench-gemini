@@ -6,6 +6,7 @@
 
 - [系统架构与模块说明](./docs/ARCHITECTURE.md)
 - [生产级产品开发计划（Python Agent 技术路线）](./docs/PRODUCTION_ROADMAP.md)
+- [PostgreSQL 18 + pgvector SQL 初始化说明](./sql/README.md)
 
 ---
 
@@ -13,16 +14,23 @@
 
 ### 方式一：标准前后端分离运行（Python FastAPI + Next.js）
 
-1. **启动 Python 后端（`backend/`）**：
+1. **初始化本地 PostgreSQL 18 + pgvector（`sql/`）**：
+
+```bash
+psql "$DATABASE_URL" -f sql/001_init_schema.sql
+psql "$DATABASE_URL" -f sql/002_seed_medical_docs.sql
+```
+
+2. **启动 Python 后端（`backend/`）**：
 
 ```bash
 cd backend
 python -m venv .venv
 source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp ../.env.example .env     # 填写 DEEPSEEK_API_KEY、可选 DATABASE_URL
+cp ../.env.example .env     # 填写 DEEPSEEK_API_KEY、DATABASE_URL（及可选 FALLBACK_LLM_*）
 
-# 可选：初始化 PostgreSQL + pgvector 知识库
+# 初始化 Checkpointer 并写入知识库向量（若配置了 EMBEDDING_API_KEY）
 python scripts/init_db.py
 python scripts/seed_knowledge.py
 

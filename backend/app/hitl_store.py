@@ -108,3 +108,38 @@ def resolve(
     except Exception as e:
         logger.warning("HITL resolve failed: %s", e)
     _memory.pop(token, None)
+
+
+def list_pending(limit: int = 50) -> list[dict[str, Any]]:
+    try:
+        from app.db import db_conn
+
+        with db_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT token, session_id, message, draft_reply, agent_path, risk_level, created_at, status
+                FROM hitl_pending
+                WHERE status = 'pending'
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "token": row["token"],
+                "session_id": row["session_id"],
+                "message": row["message"],
+                "draft_reply": row["draft_reply"],
+                "agent_path": row.get("agent_path") or [],
+                "risk_level": row.get("risk_level") or "high",
+                "created_at": str(row.get("created_at") or ""),
+                "status": row["status"],
+            }
+            for row in (rows or [])
+        ]
+    except Exception as e:
+        logger.debug("HITL list_pending fallback to memory: %s", e)
+        items = [{"token": tok, **val} for tok, val in _memory.items()]
+        items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return items[:limit]

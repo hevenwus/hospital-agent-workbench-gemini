@@ -5,7 +5,7 @@ import operator
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Generator, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -18,7 +18,7 @@ from app.agents.guardrails import (
     output_audit,
     should_escalate_to_hitl,
 )
-from app.agents.llm import get_llm, has_llm_key
+from app.agents.llm import has_llm_key, invoke_with_fallback
 from app.agents.tools import (
     APPOINTMENT_TOOLS,
     DRUG_TOOLS,
@@ -201,14 +201,12 @@ def _run_expert(
 
     if has_llm_key():
         try:
-            llm = get_llm(temperature=0.2)
-            llm_with_tools = llm.bind_tools(tools)
             history_msgs = list(state["messages"][-8:])
             if doctor_note:
                 history_msgs.append(HumanMessage(content=f"[医生审核修改意见]：{doctor_note}"))
             messages: list[BaseMessage] = [SystemMessage(content=system_prompt)] + history_msgs
             tool_logs: list[dict[str, Any]] = []
-            ai: AIMessage = llm_with_tools.invoke(messages)
+            ai: AIMessage = invoke_with_fallback(messages, temperature=0.2, tools=tools)
             for _ in range(3):
                 if not ai.tool_calls:
                     break
@@ -229,7 +227,7 @@ def _run_expert(
                         )
                     )
                 messages.extend(tool_msgs)
-                ai = llm_with_tools.invoke(messages)
+                ai = invoke_with_fallback(messages, temperature=0.2, tools=tools)
             content = ai.content if isinstance(ai.content, str) else str(ai.content)
             return {
                 result_key: content,
@@ -296,11 +294,13 @@ def supervisor_node(state: HospitalState) -> dict[str, Any]:
 
     if has_llm_key() and state.get("mode") == "llm":
         try:
-            llm = get_llm(temperature=0.0)
             history = "\n".join(f"{m.type}: {str(m.content)[:200]}" for m in state["messages"][-6:])
             existing = [f"{k}: done" for k, v in done_keys.items() if v]
             prompt = f"History:\n{history}\n\nDone:\n{chr(10).join(existing) if existing else '(none)'}\n\nNext (one word)?"
-            resp = llm.invoke([SystemMessage(content=SUPERVISOR_SYSTEM), HumanMessage(content=prompt)])
+            resp = invoke_with_fallback(
+                [SystemMessage(content=SUPERVISOR_SYSTEM), HumanMessage(content=prompt)],
+                temperature=0.0,
+            )
             raw = (str(resp.content) or "").strip().lower()
             next_ = "FINISH"
             if "finish" in raw or "结束" in raw:
@@ -537,4 +537,152 @@ def run_hospital_agent(
         "guardrails": guardrails_summary,
         "steps": steps,
         "mode": result.get("mode", mode),
+    }
+
+
+_STAGE_LABELS: dict[str, str] = {
+    "input_guardrail": "输入护栏安全校验…",
+    "supervisor": "Supervisor 正在识别意图并调度专家…",
+    "triage": "分诊专家正在评估症状与科室…",
+    "appointment": "预约专家正在检索医生排班与号源…",
+    "insurance": "保险专家正在核对医保报销政策…",
+    "drug": "药品安全专家正在核查药物相互作用…",
+    "final": "5层输出安全审计与 HITL 风险复核…",
+}
+
+
+def stream_hospital_agent(
+    message: str,
+    session_id: str,
+    force_agent: str | None = None,
+    doctor_revision_note: str | None = None,
+) -> Generator[dict[str, Any], None, None]:
+    """Stream LangGraph node progress events followed by a final ChatResponse-compatible payload."""
+    yield {
+        "event": "stage",
+        "data": {"node": "input_guardrail", "label": _STAGE_LABELS["input_guardrail"]},
+    }
+
+    guard = input_guardrail(message)
+    input_step = {
+        "node": "input_guardrail",
+        "detail": f"risk={guard['risk_level'].value}, allowed={guard['allowed']}",
+        "timestamp": _now_iso(),
+    }
+    if not guard["allowed"]:
+        yield {
+            "event": "final",
+            "data": {
+                "reply": guard["reply"],
+                "session_id": session_id,
+                "agent_path": ["input_guardrail"],
+                "risk_level": guard["risk_level"].value,
+                "requires_hitl": False,
+                "hitl_token": None,
+                "tool_calls": [],
+                "guardrails": GuardrailSummary(
+                    input_risk=guard["risk_level"],
+                    input_reason=guard["reason"],
+                    output_safe=True,
+                    hitl_escalated=False,
+                ),
+                "steps": [TraceStep(**input_step)],
+                "mode": "rule_fallback",
+            },
+        }
+        return
+
+    risk_level: RiskLevel = guard["risk_level"]
+    requires_hitl = guard.get("requires_hitl", False)
+    graph = get_hospital_graph()
+    config = {"configurable": {"thread_id": session_id}}
+    mode = "llm" if has_llm_key() else "rule_fallback"
+
+    initial: HospitalState = {
+        "messages": [HumanMessage(content=message)],
+        "next_agent": "",
+        "force_agent": force_agent or "",
+        "doctor_revision_note": doctor_revision_note or "",
+        "agent_path": [],
+        "triage_result": "",
+        "appointment_result": "",
+        "insurance_result": "",
+        "drug_result": "",
+        "risk_level": risk_level.value,
+        "input_reason": guard.get("reason"),
+        "output_safe": True,
+        "output_reason": None,
+        "fact_check_hint": None,
+        "requires_hitl": requires_hitl,
+        "hitl_token": None,
+        "final_reply": "",
+        "tool_calls_log": [],
+        "steps_log": [input_step],
+        "mode": mode,
+    }
+
+    agent_path: list[str] = []
+    tool_calls_raw: list[dict[str, Any]] = []
+    steps_raw: list[dict[str, str]] = [input_step]
+    merged: dict[str, Any] = dict(initial)
+
+    for chunk in graph.stream(initial, config=config, stream_mode="updates"):
+        for node_name, update in chunk.items():
+            if not isinstance(update, dict):
+                continue
+            label = _STAGE_LABELS.get(node_name, f"正在执行 {node_name}…")
+            yield {
+                "event": "stage",
+                "data": {
+                    "node": node_name,
+                    "label": label,
+                    "next_agent": update.get("next_agent"),
+                },
+            }
+            if update.get("agent_path"):
+                agent_path.extend(update["agent_path"])
+            if update.get("tool_calls_log"):
+                for tc in update["tool_calls_log"]:
+                    tool_calls_raw.append(tc)
+                    yield {"event": "tool_call", "data": tc}
+            if update.get("steps_log"):
+                steps_raw.extend(update["steps_log"])
+            for k, v in update.items():
+                if k not in ("messages", "agent_path", "tool_calls_log", "steps_log"):
+                    merged[k] = v
+
+    tool_calls = [
+        ToolCallInfo(
+            name=t.get("name", ""),
+            args=t.get("args") or {},
+            result=t.get("result"),
+            duration_ms=t.get("duration_ms"),
+            status=t.get("status", "ok"),
+        )
+        for t in tool_calls_raw
+    ]
+    steps = [TraceStep(**s) for s in steps_raw]
+    guardrails_summary = GuardrailSummary(
+        input_risk=risk_level,
+        input_reason=merged.get("input_reason"),
+        output_safe=bool(merged.get("output_safe", True)),
+        output_reason=merged.get("output_reason"),
+        fact_check_hint=merged.get("fact_check_hint"),
+        hitl_escalated=bool(merged.get("requires_hitl", False)),
+    )
+
+    yield {
+        "event": "final",
+        "data": {
+            "reply": merged.get("final_reply") or "请具体描述您的症状、就诊科室、医保或用药问题。",
+            "session_id": session_id,
+            "agent_path": agent_path,
+            "risk_level": merged.get("risk_level", risk_level.value),
+            "requires_hitl": merged.get("requires_hitl", False),
+            "hitl_token": merged.get("hitl_token"),
+            "tool_calls": tool_calls,
+            "guardrails": guardrails_summary,
+            "steps": steps,
+            "mode": merged.get("mode", mode),
+        },
     }

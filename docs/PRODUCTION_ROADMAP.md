@@ -17,7 +17,7 @@
 | **记忆与知识库** | PostgreSQL 18 + `pgvector` + `PostgresSaver` | 线程级状态持久化（Checkpointer）、患者长期画像、向量 + BM25 混合医疗 RAG |
 | **安全与可观测** | 5 层 Python 护栏中间件 + **LangSmith** + OpenTelemetry | 输入风控、工具 RBAC、独立 LLM 输出审计、RAG 事实核验、全链路 Trace & Eval |
 
-> **前后端解耦与沙箱适配说明**：Next.js 前端通过 `API_PROXY_TARGET`（如 `http://127.0.0.1:8000`）将 `/backend/*` 请求无缝代理到 Python FastAPI 服务；在仅支持 Node.js 22 的预览沙箱中，Next.js 内置的 `src/app/backend/api/v1/*` 作为协议 100% 对齐的轻量适配器运行。
+> **前后端解耦与沙箱适配说明**：Next.js 前端（`frontend/`）通过 `API_PROXY_TARGET`（如 `http://127.0.0.1:8000`）将 `/backend/*` 请求无缝代理到 `backend/` 中的 Python FastAPI 服务；在仅支持 Node.js 的预览沙箱中，根目录 `scripts/sandbox-dev.mjs` 提供协议对齐的本地预览适配器。
 
 ---
 
@@ -36,21 +36,23 @@
 
 ## 三、四阶段研发计划（预计 6～8 周）
 
-### Phase 1：Python 服务化底座、LangGraph 持久化与混合 RAG（第 1～2 周）
+### Phase 1：Python 服务化底座、LangGraph 持久化与混合 RAG（已落地基线实现）
 
-**核心目标**：夯实 FastAPI + LangGraph + PostgreSQL/pgvector 生产底座。
+**核心目标**：夯实 FastAPI + LangGraph + PostgreSQL 18 / `pgvector` 生产底座。
 
-1. **LangGraph 状态持久化与原生 HITL 状态机**
-   - 使用 `langgraph-checkpoint-postgres`（`PostgresSaver`）持久化 `HospitalState`，确保容器重启、多 Worker 负载均衡下 `thread_id` 状态不丢失。
-   - 升级图节点为原生 `interrupt()` 中断机制，支持医生 `approve` / `modify`（回跳专家节点重生成）/ `reject` 状态恢复。
+1. **PostgreSQL 18 + `pgvector` SQL 初始化与持久化表结构（`sql/`）**
+   - [x] 提供独立建表脚本 `sql/001_init_schema.sql`：`hitl_pending`（HITL 审批队列）、`medical_docs`（含 `source`/`version` 与 `vector(1536)` HNSW + GIN 索引）、`chat_sessions`（会话索引）、`audit_logs`（全链路 JSONB 审计表）。
+   - [x] 提供幂等知识库初始化脚本 `sql/002_seed_medical_docs.sql` 与执行说明 `sql/README.md`，支持 `psql` 直接执行或通过 `backend/scripts/init_db.py --with-seed` 初始化。
+   - [x] `PostgresSaver` 持久化 `HospitalState`，`traces.py` 与 `hitl_store.py` 优先读写 PostgreSQL（`audit_logs` / `hitl_pending`），无库环境自动降级内存。
 2. **医疗知识库与 Hybrid RAG（`pgvector`）**
-   - 使用 `langchain-postgres` + `pgvector` 构建向量检索，并与 PostgreSQL 全文/关键词检索融合（Hybrid Search + Rerank）。
-   - 每条检索结果返回 `doc_id`、来源指南名称与更新日期，支撑临床可溯源展示。
+   - [x] `backend/app/agents/rag.py` 升级为混合检索：`pgvector` 余弦相似度 + PostgreSQL `keywords` GIN / 双语同义词检索融合（RRF 权重合并）。
+   - [x] 每条检索上下文返回 `[doc_id | source v{version}]` 临床来源与版本信息，支撑可溯源展示。
 3. **FastAPI SSE 流式接口与模型高可用**
-   - 基于 FastAPI `StreamingResponse` + LangGraph `astream_events` 输出实时节点进度与逐字流。
-   - 通过 `langchain-openai` 封装主备模型网关（DeepSeek 主链路 + 备用兼容模型熔断降级）。
+   - [x] 新增 `POST /api/v1/chat/stream`（`StreamingResponse` + LangGraph `graph.stream(..., stream_mode="updates")`）输出实时节点进度与工具事件，前端 `ChatPanel` 已接入展示。
+   - [x] 新增 `GET /api/v1/sessions` 与 `GET /api/v1/hitl/pending`；前端启动时自动同步持久化的会话索引。
+   - [x] `backend/app/agents/llm.py` 支持 DeepSeek 主网关 + `FALLBACK_LLM_*` 备用网关自动降级（`invoke_with_fallback`）。
 
-**Phase 1 验收标准**：多 Uvicorn Worker 部署下重启服务，会话与 HITL 中断可精确恢复；`pgvector` 混合检索可返回来源文档 ID。
+**Phase 1 验收标准**：PostgreSQL 18 执行 `sql/001_init_schema.sql` 与 `sql/002_seed_medical_docs.sql` 后重启后端，会话列表、Audit Trace 与 HITL 待审工单可持久恢复；`pgvector` 混合检索可返回来源文档 ID 与版本；`/api/v1/chat/stream` 正常输出 SSE 事件。
 
 ---
 

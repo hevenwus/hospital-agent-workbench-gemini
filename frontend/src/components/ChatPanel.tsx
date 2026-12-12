@@ -2,7 +2,7 @@
 
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Loader2, Send } from "lucide-react";
-import { postChat } from "@/lib/api";
+import { postChatStream } from "@/lib/api";
 import type { AgentType, ChatMessage, SessionSummary } from "@/lib/types";
 import { uid } from "@/lib/utils";
 import { MessageBubble } from "./MessageBubble";
@@ -36,6 +36,7 @@ export function ChatPanel({
   const [input, setInput] = useState("");
   const [forceAgent, setForceAgent] = useState<"" | AgentType>("");
   const [loading, setLoading] = useState(false);
+  const [stageLabel, setStageLabel] = useState("护栏校验…");
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -49,6 +50,7 @@ export function ChatPanel({
     if (!content || loading) return;
 
     setError(null);
+    setStageLabel("输入护栏安全校验…");
     setLoading(true);
 
     const userMsg: ChatMessage = {
@@ -64,11 +66,20 @@ export function ChatPanel({
     setInput("");
 
     try {
-      const res = await postChat({
-        message: content,
-        session_id: sessionId,
-        force_agent: forceAgent || null,
-      });
+      const res = await postChatStream(
+        {
+          message: content,
+          session_id: sessionId,
+          force_agent: forceAgent || null,
+        },
+        (ev) => {
+          if (ev.event === "stage" && ev.data?.label) {
+            setStageLabel(ev.data.label);
+          } else if (ev.event === "tool_call" && ev.data?.name) {
+            setStageLabel(`正在调用工具：${ev.data.name}…`);
+          }
+        }
+      );
 
       const assistant: ChatMessage = {
         id: uid("a"),
@@ -161,7 +172,7 @@ export function ChatPanel({
         {loading && (
           <div className="flex items-center gap-2 text-sm text-slate-500">
             <Loader2 className="h-4 w-4 animate-spin text-hospital-600" />
-            Agent 正在处理（护栏 → 调度 → 专家 → 审计）…
+            <span>{stageLabel}</span>
           </div>
         )}
 
