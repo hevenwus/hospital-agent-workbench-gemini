@@ -335,6 +335,9 @@ async def get_session(session_id: str):
         messages = []
         if snap and snap.values:
             for m in snap.values.get("messages") or []:
+                extra = getattr(m, "additional_kwargs", None) or {}
+                if extra.get("internal_worker"):
+                    continue
                 messages.append(
                     {
                         "type": getattr(m, "type", "unknown"),

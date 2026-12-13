@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS medical_docs (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE medical_docs ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '院内临床知识库';
+ALTER TABLE medical_docs ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '2026.1';
+
 CREATE INDEX IF NOT EXISTS idx_medical_docs_category ON medical_docs (category);
 CREATE INDEX IF NOT EXISTS idx_medical_docs_keywords_gin ON medical_docs USING gin (keywords);
 CREATE INDEX IF NOT EXISTS idx_medical_docs_embedding_hnsw ON medical_docs USING hnsw (embedding vector_cosine_ops);

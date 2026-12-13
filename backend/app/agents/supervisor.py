@@ -1,6 +1,7 @@
 """Multi-agent Supervisor + expert workers — LangGraph StateGraph + deterministic fallback."""
 from __future__ import annotations
 
+import logging
 import operator
 import re
 import uuid
@@ -28,6 +29,8 @@ from app.agents.tools import (
 )
 from app.config import get_settings
 from app.models.schemas import GuardrailSummary, RiskLevel, ToolCallInfo, TraceStep
+
+logger = logging.getLogger("hospital-agent.supervisor")
 
 
 class HospitalState(TypedDict):
@@ -231,13 +234,18 @@ def _run_expert(
             content = ai.content if isinstance(ai.content, str) else str(ai.content)
             return {
                 result_key: content,
-                "messages": [AIMessage(content=f"【{agent_name}】{content}")],
+                "messages": [
+                    AIMessage(
+                        content=f"【{agent_name}】{content}",
+                        additional_kwargs={"internal_worker": True},
+                    )
+                ],
                 "agent_path": [agent_name],
                 "tool_calls_log": tool_logs,
                 "steps_log": [{"node": agent_name, "detail": f"tools={','.join(t['name'] for t in tool_logs) or 'none'}", "timestamp": _now_iso()}],
             }
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Expert %s LLM failed, falling back to rules: %s", agent_name, e)
 
     content, tool_logs = _run_worker_locally(
         agent_name,
@@ -248,7 +256,12 @@ def _run_expert(
     )
     return {
         result_key: content,
-        "messages": [AIMessage(content=f"【{agent_name}】{content}")],
+        "messages": [
+            AIMessage(
+                content=f"【{agent_name}】{content}",
+                additional_kwargs={"internal_worker": True},
+            )
+        ],
         "agent_path": [agent_name],
         "tool_calls_log": tool_logs,
         "steps_log": [{"node": agent_name, "detail": f"tools={','.join(t['name'] for t in tool_logs) or 'none'}", "timestamp": _now_iso()}],
@@ -322,8 +335,8 @@ def supervisor_node(state: HospitalState) -> dict[str, Any]:
                 "agent_path": ["supervisor"],
                 "steps_log": [{"node": "supervisor", "detail": f"llm route -> {next_}", "timestamp": _now_iso()}],
             }
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Supervisor LLM route failed, falling back to rules: %s", e)
 
     rule_agents = [a for a in _classify_by_rules(last_human, list(state["messages"])) if not done_keys.get(a)]
     next_ = rule_agents[0] if rule_agents else "FINISH"

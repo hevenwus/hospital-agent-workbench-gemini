@@ -283,8 +283,30 @@ function isPortListening(port) {
   });
 }
 
-function startPreviewBackend() {
-  const server = http.createServer(async (req, res) => {
+function startPreviewBackend(preferredPort) {
+  const server = createPreviewServer();
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      if (err && err.code === "EADDRINUSE" && preferredPort !== 0) {
+        server.listen(0, "127.0.0.1");
+        return;
+      }
+      reject(err);
+    };
+    server.once("error", onError);
+    server.once("listening", () => {
+      server.removeListener("error", onError);
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : preferredPort;
+      console.log(`[sandbox-dev] Preview backend shim listening on http://127.0.0.1:${boundPort}`);
+      resolve({ server, port: boundPort });
+    });
+    server.listen(preferredPort, "127.0.0.1");
+  });
+}
+
+function createPreviewServer() {
+  return http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1:8000");
     const p = url.pathname;
 
@@ -476,12 +498,6 @@ function startPreviewBackend() {
 
     sendJson(res, 404, { detail: "Not found" });
   });
-
-  const previewPort = Number(process.env.SANDBOX_API_PORT || 18000);
-  server.listen(previewPort, "127.0.0.1", () => {
-    console.log(`[sandbox-dev] Preview backend shim listening on http://127.0.0.1:${previewPort}`);
-  });
-  return server;
 }
 
 async function main() {
@@ -494,18 +510,27 @@ async function main() {
     (!currentTarget || currentTarget.includes(":8000"));
 
   if (!currentTarget || isControlPlaneConflict) {
-    shim = startPreviewBackend();
-    childEnv.API_PROXY_TARGET = `http://127.0.0.1:${previewPort}`;
+    const bound = await startPreviewBackend(previewPort);
+    shim = bound.server;
+    childEnv.API_PROXY_TARGET = `http://127.0.0.1:${bound.port}`;
   }
 
-  const nextProc = spawn("npm", ["--prefix", "frontend", "run", "dev"], {
-    stdio: "inherit",
-    env: childEnv,
-  });
+  const frontendDir = path.join(process.cwd(), "frontend");
+  const nextBin = path.join(frontendDir, "node_modules", "next", "dist", "bin", "next");
+  const nextProc = fs.existsSync(nextBin)
+    ? spawn(process.execPath, [nextBin, "dev", "--turbopack", "-p", "3000", "-H", "0.0.0.0"], {
+        cwd: frontendDir,
+        stdio: "inherit",
+        env: childEnv,
+      })
+    : spawn("npm", ["--prefix", "frontend", "run", "dev"], {
+        stdio: "inherit",
+        env: childEnv,
+      });
 
   const cleanup = () => {
     if (shim) shim.close();
-    nextProc.kill("SIGTERM");
+    if (!nextProc.killed) nextProc.kill("SIGTERM");
     process.exit(0);
   };
   process.on("SIGINT", cleanup);

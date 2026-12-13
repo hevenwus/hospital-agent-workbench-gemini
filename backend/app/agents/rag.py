@@ -147,9 +147,11 @@ class PgvectorKnowledgeStore:
                         (vec_literal, vec_literal, max(top_k * 2, 6)),
                     ).fetchall()
                 for rank, row in enumerate(vec_rows or []):
+                    vec_score = float(row.get("vec_score") or 0.0)
+                    if vec_score < 0.30:
+                        continue
                     has_vector = True
                     doc_id = row["id"]
-                    vec_score = max(0.0, float(row.get("vec_score") or 0.0))
                     rrf = 1.0 / (60.0 + rank + 1)
                     merged[doc_id] = {
                         "row": row,
@@ -158,7 +160,7 @@ class PgvectorKnowledgeStore:
         except Exception as e:
             logger.debug("pgvector search skip: %s", e)
 
-        # 2. PostgreSQL keyword / GIN lexical search
+        # 2. PostgreSQL keyword / GIN lexical search (supports unspaced Chinese queries)
         try:
             with db_conn() as conn:
                 kw_rows = conn.execute(
@@ -168,12 +170,17 @@ class PgvectorKnowledgeStore:
                     WHERE content ILIKE ANY(%s)
                        OR category ILIKE ANY(%s)
                        OR keywords && %s::text[]
+                       OR EXISTS (
+                            SELECT 1 FROM unnest(keywords) kw
+                            WHERE %s ILIKE '%%' || kw || '%%'
+                       )
                     LIMIT %s
                     """,
                     (
                         [f"%{t}%" for t in terms],
                         [f"%{t}%" for t in terms],
                         [t.lower() for t in terms] + terms,
+                        query,
                         max(top_k * 3, 10),
                     ),
                 ).fetchall()

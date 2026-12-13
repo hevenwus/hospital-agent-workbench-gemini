@@ -60,3 +60,27 @@ def test_hitl_escalation():
 def test_fact_check_hint_triggers_when_ungrounded():
     hint = fact_check_hint("不存在的偏方xyz", "建议服用某种未知草药")
     assert hint is not None
+
+
+def test_settings_ignores_empty_strings(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("PORT", "")
+    monkeypatch.setenv("APP_ENV", "")
+    monkeypatch.setenv("HITL_ENABLED", "")
+    monkeypatch.setenv("PGVECTOR_DIM", "")
+    s = Settings(_env_file=None)
+    assert s.port == 8000
+    assert s.app_env == "development"
+    assert s.hitl_enabled is True
+    assert s.pgvector_dim == 1536
+
+
+def test_rag_context_includes_source_and_version():
+    from app.agents.rag import get_knowledge_store
+
+    store = get_knowledge_store()
+    ctx = store.as_context("阿司匹林和华法林相互作用")
+    assert "drug-001" in ctx
+    assert "v2026.1" in ctx
+
