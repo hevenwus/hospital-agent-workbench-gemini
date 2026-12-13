@@ -126,8 +126,21 @@ def test_his_book_appointment_idempotent_and_layer2_blocked():
 def test_auth_rbac_isolation_and_doctor_claim(monkeypatch):
     import pytest
     from fastapi import HTTPException
+
+    import app.auth as auth
+
+    # Hermetic: never touch the real staff_credentials table, and never let a
+    # DOCTOR_PASSCODE from the environment short-circuit the claim flow.
+    class _StubSettings:
+        doctor_passcode = ""
+        postgres_ready = False
+        auth_jwt_secret = "test-secret-for-hermetic-auth-tests"
+
+    monkeypatch.setattr(auth, "get_settings", lambda: _StubSettings())
+    monkeypatch.setattr(auth, "get_staff_credential", lambda role="doctor": None)
+    auth._MEMORY_CREDENTIALS.clear()
+
     from app.auth import (
-        _MEMORY_STAFF_CREDENTIALS,
         authenticate_doctor,
         claim_doctor_passcode,
         create_access_token,
@@ -136,7 +149,6 @@ def test_auth_rbac_isolation_and_doctor_claim(monkeypatch):
         require_doctor_role,
     )
 
-    _MEMORY_STAFF_CREDENTIALS.clear()
     monkeypatch.setenv("DOCTOR_PASSCODE", "")
     assert get_auth_status()["requires_claim"] is True
 
@@ -150,13 +162,13 @@ def test_auth_rbac_isolation_and_doctor_claim(monkeypatch):
     doctor = authenticate_doctor("DR-TEST", "TestPass#2026")
     assert doctor.role == "doctor"
 
-    patient_tok, _ = create_access_token("patient-1", "patient")
+    patient_tok, _ = create_access_token(subject="patient-1", role="patient")
     patient_principal = decode_access_token(patient_tok)
     with pytest.raises(HTTPException) as exc_forbidden:
         require_doctor_role(patient_principal)
     assert exc_forbidden.value.status_code == 403
 
-    doc_tok, _ = create_access_token("DR-TEST", "doctor")
+    doc_tok, _ = create_access_token(subject="DR-TEST", role="doctor")
     doc_principal = decode_access_token(doc_tok)
     assert require_doctor_role(doc_principal).sub == "DR-TEST"
 

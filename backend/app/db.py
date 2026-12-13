@@ -1,6 +1,7 @@
 """PostgreSQL connection pool and business tables (HITL / knowledge / sessions / audit)."""
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 from contextlib import contextmanager
@@ -255,6 +256,7 @@ def get_pool():
             open=True,
         )
         logger.info("PostgreSQL connection pool ready")
+        atexit.register(close_pool)
         return _pool
     except Exception as e:
         _pool_failed = True

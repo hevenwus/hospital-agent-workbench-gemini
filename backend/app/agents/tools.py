@@ -57,7 +57,7 @@ class MedicalKnowledgeSearchInput(BaseModel):
     query: str = Field(..., min_length=1, max_length=300, description="检索关键词")
 
 
-@tool(args_schema=CheckDrugInteractionInput, handle_tool_error=True)
+@tool(args_schema=CheckDrugInteractionInput)
 def check_drug_interaction(drug_a: str, drug_b: str) -> str:
     """检查两种药品之间是否存在已知相互作用。"""
     client = get_his_client()
@@ -75,7 +75,7 @@ def check_drug_interaction(drug_a: str, drug_b: str) -> str:
     return f"知识库检索结果：\n{ctx}\n\n（如无明确高风险记录，仍建议咨询药师或医生）"
 
 
-@tool(args_schema=SearchSymptomGuideInput, handle_tool_error=True)
+@tool(args_schema=SearchSymptomGuideInput)
 def search_symptom_guide(symptoms: str) -> str:
     """根据症状描述检索分诊与就诊建议指南。"""
     store = get_knowledge_store()
@@ -83,7 +83,7 @@ def search_symptom_guide(symptoms: str) -> str:
     return f"症状相关指南：\n{ctx}"
 
 
-@tool(args_schema=QueryAppointmentSlotsInput, handle_tool_error=True)
+@tool(args_schema=QueryAppointmentSlotsInput)
 def query_appointment_slots(department: str, preferred_date: str | None = None) -> str:
     """查询指定科室的可预约号源（经 HIS 客户端，带 3s 超时重试与幂等保护）。"""
     client = get_his_client()
@@ -111,7 +111,7 @@ def query_appointment_slots(department: str, preferred_date: str | None = None) 
     return f"{dept} 当前可预约时段：{', '.join(slots)}"
 
 
-@tool(args_schema=GetDoctorScheduleInput, handle_tool_error=True)
+@tool(args_schema=GetDoctorScheduleInput)
 def get_doctor_schedule(doctor_name: str | None = None, department: str | None = None) -> str:
     """查询医生或指定科室的门诊出诊时间表（经 HIS 客户端）。"""
     client = get_his_client()
@@ -130,7 +130,7 @@ def get_doctor_schedule(doctor_name: str | None = None, department: str | None =
     )
 
 
-@tool(args_schema=BookAppointmentInput, handle_tool_error=True)
+@tool(args_schema=BookAppointmentInput)
 def book_appointment_slot(
     patient_id: str,
     department: str,
@@ -158,7 +158,7 @@ def book_appointment_slot(
     )
 
 
-@tool(args_schema=CheckInsuranceCoverageInput, handle_tool_error=True)
+@tool(args_schema=CheckInsuranceCoverageInput)
 def check_insurance_coverage(service: str, insurance_type: str = "职工医保") -> str:
     """查询某项服务在指定医保类型下的大致报销情况。"""
     store = get_knowledge_store()
@@ -166,7 +166,7 @@ def check_insurance_coverage(service: str, insurance_type: str = "职工医保")
     return f"保险政策参考：\n{ctx}\n\n具体以当地定点医院结算为准。"
 
 
-@tool(args_schema=MedicalKnowledgeSearchInput, handle_tool_error=True)
+@tool(args_schema=MedicalKnowledgeSearchInput)
 def medical_knowledge_search(query: str) -> str:
     """通用医疗知识库检索。"""
     store = get_knowledge_store()
