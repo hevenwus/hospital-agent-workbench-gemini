@@ -13,6 +13,9 @@
      - `audit_logs`：全链路执行与 5 层护栏审计日志表
 2. `002_seed_medical_docs.sql`：
    - 幂等导入 13 条标准医疗知识条目（含 `source` 与 `version`）
+3. `003_phase2_auth_his.sql`（Phase 2 增量脚本）：
+   - 为 `hitl_pending` 幂等新增 `sla_deadline`、`tool_calls`（JSONB）与 `updated_at`
+   - 创建 `staff_credentials` 表用于安全存储医生审方口令 `scrypt` 哈希
 
 ## 执行方式
 
@@ -21,6 +24,7 @@
 ```bash
 psql "$DATABASE_URL" -f sql/001_init_schema.sql
 psql "$DATABASE_URL" -f sql/002_seed_medical_docs.sql
+psql "$DATABASE_URL" -f sql/003_phase2_auth_his.sql
 ```
 
 ### 方式二：通过 Python 初始化脚本执行（推荐，可同时生成向量 Embedding 与 LangGraph Checkpoint 表）

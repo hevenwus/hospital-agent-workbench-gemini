@@ -84,3 +84,80 @@ def test_rag_context_includes_source_and_version():
     assert "drug-001" in ctx
     assert "v2026.1" in ctx
 
+
+def test_his_timeout_retries_and_degrades():
+    import pytest
+    from app.agents.his_client import HISServiceError, get_his_client
+
+    client = get_his_client()
+    with pytest.raises(HISServiceError):
+        client.query_slots("神经内科", simulate_timeout=True)
+
+    audit = execute_tool_with_audit(
+        "query_appointment_slots",
+        {"department": "神经内科", "preferred_date": "__timeout__"},
+        RiskLevel.LOW,
+    )
+    assert audit.status == "error"
+    assert "HIS 系统降级提示" in (audit.result or "")
+
+
+def test_his_book_appointment_idempotent_and_layer2_blocked():
+    from app.agents.his_client import get_his_client
+
+    client = get_his_client()
+    r1 = client.book_appointment(
+        patient_id="P-1001",
+        department="神经内科",
+        slot="2026-12-12 10:00",
+        idempotency_key="idem-test-001",
+    )
+    r2 = client.book_appointment(
+        patient_id="P-1001",
+        department="神经内科",
+        slot="2026-12-12 10:00",
+        idempotency_key="idem-test-001",
+    )
+    assert r1["reservation_id"] == r2["reservation_id"]
+    assert r2["idempotent_replay"] is True
+    assert tool_permission_check("book_appointment_slot", RiskLevel.HIGH) is False
+
+
+def test_auth_rbac_isolation_and_doctor_claim(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from app.auth import (
+        _MEMORY_STAFF_CREDENTIALS,
+        authenticate_doctor,
+        claim_doctor_passcode,
+        create_access_token,
+        decode_access_token,
+        get_auth_status,
+        require_doctor_role,
+    )
+
+    _MEMORY_STAFF_CREDENTIALS.clear()
+    monkeypatch.setenv("DOCTOR_PASSCODE", "")
+    assert get_auth_status()["requires_claim"] is True
+
+    claim_doctor_passcode(doctor_id="DR-TEST", passcode="TestPass#2026")
+    assert get_auth_status()["requires_claim"] is False
+
+    with pytest.raises(HTTPException) as exc_claimed:
+        claim_doctor_passcode(doctor_id="DR-TEST2", passcode="Another#2026")
+    assert exc_claimed.value.status_code == 409
+
+    doctor = authenticate_doctor("DR-TEST", "TestPass#2026")
+    assert doctor.role == "doctor"
+
+    patient_tok, _ = create_access_token("patient-1", "patient")
+    patient_principal = decode_access_token(patient_tok)
+    with pytest.raises(HTTPException) as exc_forbidden:
+        require_doctor_role(patient_principal)
+    assert exc_forbidden.value.status_code == 403
+
+    doc_tok, _ = create_access_token("DR-TEST", "doctor")
+    doc_principal = decode_access_token(doc_tok)
+    assert require_doctor_role(doc_principal).sub == "DR-TEST"
+
+

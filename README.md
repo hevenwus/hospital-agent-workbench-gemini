@@ -19,6 +19,7 @@
 ```bash
 psql "$DATABASE_URL" -f sql/001_init_schema.sql
 psql "$DATABASE_URL" -f sql/002_seed_medical_docs.sql
+psql "$DATABASE_URL" -f sql/003_phase2_auth_his.sql
 ```
 
 2. **启动 Python 后端（`backend/`）**：
@@ -28,9 +29,9 @@ cd backend
 python -m venv .venv
 source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp ../.env.example .env     # 填写 DEEPSEEK_API_KEY、DATABASE_URL（及可选 FALLBACK_LLM_*）
+cp ../.env.example .env     # 填写 DEEPSEEK_API_KEY、DATABASE_URL、AUTH_JWT_SECRET（及可选 DOCTOR_PASSCODE / HIS_API_BASE_URL）
 
-# 初始化 Checkpointer 并写入知识库向量（若配置了 EMBEDDING_API_KEY）
+# 初始化表结构、Checkpointer 并写入知识库向量（若配置了 EMBEDDING_API_KEY）
 python scripts/init_db.py
 python scripts/seed_knowledge.py
 
@@ -41,7 +42,7 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 - 运行 CLI Eval 评测：`python backend/eval/run_eval.py`
 - 运行单元测试：`pytest backend/tests/test_guardrails.py`
 
-2. **启动 Next.js 前端（`frontend/`）**：
+3. **启动 Next.js 前端（`frontend/`）**：
 
 ```bash
 cd frontend
@@ -49,7 +50,8 @@ npm install
 npm run dev
 ```
 
-访问 `http://localhost:3000`（`frontend/next.config.ts` 默认将 `/backend/*` 代理至 `http://127.0.0.1:8000/*`）。
+- 患者工作台：`http://localhost:3000`（`frontend/next.config.ts` 默认将 `/backend/*` 代理至 `http://127.0.0.1:8000/*`）
+- 独立医生审方台：`http://localhost:3000/doctor`（若 `.env` 未设置 `DOCTOR_PASSCODE`，首次访问可在页面完成一次性医生口令设置与登录）
 
 ### 方式二：在线沙箱预览（根目录一键启动）
 

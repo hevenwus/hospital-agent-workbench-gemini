@@ -74,6 +74,8 @@ def tool_permission_check(tool_name: str, risk_level: RiskLevel) -> bool:
     if tool_name in _RESTRICTED_TOOLS:
         return False
     if risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL):
+        if tool_name == "book_appointment_slot":
+            return False
         return tool_name not in _RESTRICTED_TOOLS
     return True
 

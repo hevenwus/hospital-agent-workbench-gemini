@@ -67,7 +67,7 @@ class HITLDecision(BaseModel):
     hitl_token: str
     approved: bool = False
     action: Literal["approve", "reject", "modify"] | None = None
-    doctor_id: str = Field(..., min_length=1)
+    doctor_id: str | None = None
     note: str | None = None
 
 
@@ -78,6 +78,53 @@ class HITLResponse(BaseModel):
     agent_path: list[str] = Field(default_factory=list)
     requires_hitl: bool = False
     hitl_token: str | None = None
+
+
+class HITLQueueItem(BaseModel):
+    token: str
+    session_id: str
+    message: str
+    draft_reply: str
+    agent_path: list[str] = Field(default_factory=list)
+    risk_level: RiskLevel = RiskLevel.HIGH
+    tool_calls: list[ToolCallInfo] = Field(default_factory=list)
+    status: str = "pending"
+    sla_deadline: str | None = None
+    sla_remaining_seconds: int | None = None
+    sla_breached: bool = False
+    doctor_id: str | None = None
+    note: str | None = None
+    created_at: str = ""
+    resolved_at: str | None = None
+
+
+class AuthStatusResponse(BaseModel):
+    doctor_passcode_configured: bool
+    doctor_claimed: bool
+    requires_claim: bool
+
+
+class DoctorAuthRequest(BaseModel):
+    doctor_id: str = Field(..., min_length=2, max_length=64)
+    passcode: str = Field(..., min_length=1, max_length=128)
+
+
+class PatientSessionRequest(BaseModel):
+    patient_id: str | None = Field(None, max_length=64)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    role: Literal["patient", "doctor", "admin"]
+    user_id: str
+    expires_in: int
+
+
+class AuthMeResponse(BaseModel):
+    user_id: str
+    role: Literal["patient", "doctor", "admin"]
+    exp: int
 
 
 class HealthResponse(BaseModel):

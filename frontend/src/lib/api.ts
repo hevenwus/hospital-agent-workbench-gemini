@@ -1,13 +1,16 @@
 import type {
+  AuthStatus,
   ChatRequest,
   ChatResponse,
   ChatStreamEvent,
   EvalReport,
   HealthResponse,
   HITLDecision,
+  HITLQueueItem,
   HITLResponse,
   RemoteSessionSummary,
   SessionHistory,
+  TokenResponse,
   TraceRecord,
 } from "./types";
 
@@ -17,14 +20,22 @@ function baseUrl() {
   return raw.replace(/\/$/, "");
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  bearerToken?: string | null
+): Promise<T> {
   const url = `${baseUrl()}${path}`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+  if (bearerToken) {
+    headers["Authorization"] = `Bearer ${bearerToken}`;
+  }
   const res = await fetch(url, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
+    headers,
   });
   if (!res.ok) {
     let detail = res.statusText;
@@ -41,6 +52,31 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function getHealth() {
   return request<HealthResponse>("/api/v1/health");
+}
+
+export function getAuthStatus() {
+  return request<AuthStatus>("/api/v1/auth/status");
+}
+
+export function claimDoctorPasscode(doctorId: string, passcode: string) {
+  return request<TokenResponse>("/api/v1/auth/doctor/claim", {
+    method: "POST",
+    body: JSON.stringify({ doctor_id: doctorId, passcode }),
+  });
+}
+
+export function loginDoctor(doctorId: string, passcode: string) {
+  return request<TokenResponse>("/api/v1/auth/doctor/login", {
+    method: "POST",
+    body: JSON.stringify({ doctor_id: doctorId, passcode }),
+  });
+}
+
+export function createPatientSession(patientId?: string) {
+  return request<TokenResponse>("/api/v1/auth/patient/session", {
+    method: "POST",
+    body: JSON.stringify({ patient_id: patientId || null }),
+  });
 }
 
 export function postChat(body: ChatRequest) {
@@ -130,11 +166,31 @@ export async function postChatStream(
   return finalResponse;
 }
 
-export function postHitl(body: HITLDecision) {
-  return request<HITLResponse>("/api/v1/hitl/decide", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+export function getHitlPending(token: string) {
+  return request<{ items: HITLQueueItem[] }>("/api/v1/hitl/pending", {}, token);
+}
+
+export function getHitlHistory(token: string) {
+  return request<{ items: HITLQueueItem[] }>("/api/v1/hitl/history", {}, token);
+}
+
+export function getHitlSessionEvidence(sessionId: string, token: string) {
+  return request<{
+    session_id: string;
+    messages: Array<{ type?: string; content?: string }>;
+    traces: TraceRecord[];
+  }>(`/api/v1/hitl/session/${encodeURIComponent(sessionId)}`, {}, token);
+}
+
+export function postHitl(body: HITLDecision, token: string) {
+  return request<HITLResponse>(
+    "/api/v1/hitl/decide",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    token
+  );
 }
 
 export function listSessions() {

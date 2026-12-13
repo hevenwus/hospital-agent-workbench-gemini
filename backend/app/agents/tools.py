@@ -1,52 +1,81 @@
-"""Medical tools + audited execution wrapper (Day 2 + Day 5 Layer 2)."""
+"""Production-ready medical tools with Pydantic v2 args_schema, HIS client, and audited execution."""
 from __future__ import annotations
 
+import logging
 import time
-from typing import Any
+from typing import Any, Literal
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
+from pydantic import BaseModel, Field
 
 from app.agents.guardrails import tool_permission_check
+from app.agents.his_client import HISServiceError, get_his_client
 from app.agents.rag import get_knowledge_store
 from app.models.schemas import RiskLevel, ToolCallInfo
 
-_MOCK_SLOTS: dict[str, list[str]] = {
-    "神经内科": ["2026-12-11 09:00", "2026-12-11 14:30", "2026-12-12 10:00"],
-    "心内科": ["2026-12-11 08:30", "2026-12-11 15:00", "2026-12-12 09:30"],
-    "急诊": ["随时可挂号（24小时开放）"],
-    "普通内科": ["2026-12-11 09:30", "2026-12-11 11:00", "2026-12-12 09:00"],
-    "消化内科": ["2026-12-11 10:30", "2026-12-12 14:00"],
-}
-
-_MOCK_DOCTOR_SCHEDULES = [
-    {"name": "张敏", "title": "主任医师", "department": "神经内科", "schedule": "周三上午 08:00-12:00、周五全天 08:00-17:00"},
-    {"name": "李明", "title": "副主任医师", "department": "心内科", "schedule": "周一全天 08:00-17:00、周四上午 08:00-12:00"},
-    {"name": "王华", "title": "主治医师", "department": "普通内科", "schedule": "周一至周五上午 08:00-12:00"},
-    {"name": "陈静", "title": "副主任医师", "department": "消化内科", "schedule": "周二全天 08:00-17:00、周六上午 08:30-11:30"},
-]
-
-_MOCK_DRUG_INTERACTIONS = {
-    frozenset(["阿司匹林", "华法林"]): "高风险：联用显著增加出血风险，禁止常规联用。",
-    frozenset(["布洛芬", "阿司匹林"]): "中风险：可能削弱阿司匹林心血管保护作用，建议间隔服用并遵医嘱。",
-    frozenset(["二甲双胍", "造影剂"]): "高风险：造影前后需停用二甲双胍，防止乳酸酸中毒。",
-    frozenset(["头孢", "酒精"]): "高风险：头孢类抗生素与酒精同服可引发双硫仑样反应，服药及停药7天内严禁饮酒。",
-}
+logger = logging.getLogger("hospital-agent.tools")
 
 
-@tool
+class CheckDrugInteractionInput(BaseModel):
+    drug_a: str = Field(..., min_length=1, max_length=64, description="第一种药品名称")
+    drug_b: str = Field(..., min_length=1, max_length=64, description="第二种药品名称")
+
+
+class SearchSymptomGuideInput(BaseModel):
+    symptoms: str = Field(..., min_length=1, max_length=500, description="患者症状描述")
+
+
+class QueryAppointmentSlotsInput(BaseModel):
+    department: str = Field(..., min_length=2, max_length=64, description="目标就诊科室")
+    preferred_date: str | None = Field(
+        None,
+        max_length=32,
+        description="期望就诊日期（YYYY-MM-DD 格式或留空）",
+    )
+
+
+class GetDoctorScheduleInput(BaseModel):
+    doctor_name: str | None = Field(None, max_length=32, description="医生姓名")
+    department: str | None = Field(None, max_length=64, description="科室名称")
+
+
+class BookAppointmentInput(BaseModel):
+    patient_id: str = Field(..., min_length=2, max_length=64, description="患者就诊卡号/ID")
+    department: str = Field(..., min_length=2, max_length=64, description="预约科室")
+    slot: str = Field(..., min_length=4, max_length=32, description="预约时段")
+    idempotency_key: str | None = Field(None, max_length=64, description="幂等防重键")
+
+
+class CheckInsuranceCoverageInput(BaseModel):
+    service: str = Field(..., min_length=1, max_length=200, description="咨询的诊疗或药品服务")
+    insurance_type: Literal["职工医保", "居民医保", "自费"] = Field(
+        "职工医保", description="参保类型"
+    )
+
+
+class MedicalKnowledgeSearchInput(BaseModel):
+    query: str = Field(..., min_length=1, max_length=300, description="检索关键词")
+
+
+@tool(args_schema=CheckDrugInteractionInput, handle_tool_error=True)
 def check_drug_interaction(drug_a: str, drug_b: str) -> str:
     """检查两种药品之间是否存在已知相互作用。"""
-    a, b = drug_a.strip(), drug_b.strip()
-    for pair, msg in _MOCK_DRUG_INTERACTIONS.items():
-        d1, d2 = tuple(pair)
-        if (d1 in a and d2 in b) or (d2 in a and d1 in b):
-            return msg
+    client = get_his_client()
+    try:
+        res = client.check_drug_interaction(drug_a, drug_b)
+        if res.get("matched") and res.get("message"):
+            return res["message"]
+    except HISServiceError as e:
+        raise ToolException(
+            f"【系统降级提示】{e}。请勿自行联合用药，务必线下咨询执业医师或临床药师。"
+        ) from e
+
     store = get_knowledge_store()
-    ctx = store.as_context(f"{a} {b} 相互作用")
+    ctx = store.as_context(f"{drug_a.strip()} {drug_b.strip()} 相互作用")
     return f"知识库检索结果：\n{ctx}\n\n（如无明确高风险记录，仍建议咨询药师或医生）"
 
 
-@tool
+@tool(args_schema=SearchSymptomGuideInput, handle_tool_error=True)
 def search_symptom_guide(symptoms: str) -> str:
     """根据症状描述检索分诊与就诊建议指南。"""
     store = get_knowledge_store()
@@ -54,20 +83,27 @@ def search_symptom_guide(symptoms: str) -> str:
     return f"症状相关指南：\n{ctx}"
 
 
-@tool
+@tool(args_schema=QueryAppointmentSlotsInput, handle_tool_error=True)
 def query_appointment_slots(department: str, preferred_date: str | None = None) -> str:
-    """查询指定科室的可预约号源。"""
-    dept = department.strip()
-    slots = _MOCK_SLOTS.get(dept)
-    if not slots:
-        for k, v in _MOCK_SLOTS.items():
-            if dept in k or k in dept:
-                slots = v
-                dept = k
-                break
+    """查询指定科室的可预约号源（经 HIS 客户端，带 3s 超时重试与幂等保护）。"""
+    client = get_his_client()
+    simulate_timeout = preferred_date == "__timeout__"
+    try:
+        data = client.query_slots(
+            department=department,
+            preferred_date=None if simulate_timeout else preferred_date,
+            simulate_timeout=simulate_timeout,
+        )
+    except HISServiceError as e:
+        raise ToolException(
+            f"【HIS 系统降级提示】{e}。当前无法获取实时号源，请勿编造号源，请稍后重试或致电医院导诊台。"
+        ) from e
+
+    dept = data["department"]
+    slots: list[str] = data.get("slots") or []
     if not slots:
         return f"未找到「{department}」的号源信息，请确认科室名称或转人工。"
-    if preferred_date:
+    if preferred_date and not simulate_timeout:
         filtered = [s for s in slots if preferred_date in s]
         if filtered:
             return f"{dept} 在 {preferred_date} 附近可用时段：{', '.join(filtered)}"
@@ -75,27 +111,54 @@ def query_appointment_slots(department: str, preferred_date: str | None = None) 
     return f"{dept} 当前可预约时段：{', '.join(slots)}"
 
 
-@tool
+@tool(args_schema=GetDoctorScheduleInput, handle_tool_error=True)
 def get_doctor_schedule(doctor_name: str | None = None, department: str | None = None) -> str:
-    """查询医生或指定科室的门诊出诊时间表（Day 2 课程工具）。"""
-    doc_q = (doctor_name or "").strip()
-    dept_q = (department or "").strip()
-    matches = []
-    for d in _MOCK_DOCTOR_SCHEDULES:
-        if doc_q and doc_q in d["name"]:
-            matches.append(d)
-        elif dept_q and (dept_q in d["department"] or d["department"] in dept_q):
-            matches.append(d)
-        elif not doc_q and not dept_q:
-            matches.append(d)
+    """查询医生或指定科室的门诊出诊时间表（经 HIS 客户端）。"""
+    client = get_his_client()
+    try:
+        data = client.get_schedules(doctor_name=doctor_name, department=department)
+    except HISServiceError as e:
+        raise ToolException(
+            f"【HIS 系统降级提示】{e}。暂时无法查询排班信息，请联系门诊导诊台确认。"
+        ) from e
+
+    matches = data.get("schedules") or []
     if not matches:
-        return f"未找到「{doc_q or dept_q}」的医生出诊信息，可咨询门诊导诊台。"
+        return f"未找到「{doctor_name or department}」的医生出诊信息，可咨询门诊导诊台。"
     return "\n".join(
         f"{d['name']}（{d['title']} · {d['department']}）：{d['schedule']}" for d in matches
     )
 
 
-@tool
+@tool(args_schema=BookAppointmentInput, handle_tool_error=True)
+def book_appointment_slot(
+    patient_id: str,
+    department: str,
+    slot: str,
+    idempotency_key: str | None = None,
+) -> str:
+    """幂等挂号预约确认工具（HIS 写入操作，需提供患者就诊卡号/ID）。"""
+    client = get_his_client()
+    try:
+        receipt = client.book_appointment(
+            patient_id=patient_id,
+            department=department,
+            slot=slot,
+            idempotency_key=idempotency_key,
+        )
+    except HISServiceError as e:
+        raise ToolException(
+            f"【HIS 挂号失败降级】{e}。未生成挂号单，请勿重复扣费或前往未确认窗口。"
+        ) from e
+
+    replay_tag = "（幂等防重命中，已返回原预约单）" if receipt.get("idempotent_replay") else ""
+    return (
+        f"预约成功{replay_tag}：单号 {receipt['reservation_id']} · "
+        f"{receipt['department']} {receipt['slot']}（患者ID：{receipt['patient_id']}）"
+    )
+
+
+@tool(args_schema=CheckInsuranceCoverageInput, handle_tool_error=True)
 def check_insurance_coverage(service: str, insurance_type: str = "职工医保") -> str:
     """查询某项服务在指定医保类型下的大致报销情况。"""
     store = get_knowledge_store()
@@ -103,7 +166,7 @@ def check_insurance_coverage(service: str, insurance_type: str = "职工医保")
     return f"保险政策参考：\n{ctx}\n\n具体以当地定点医院结算为准。"
 
 
-@tool
+@tool(args_schema=MedicalKnowledgeSearchInput, handle_tool_error=True)
 def medical_knowledge_search(query: str) -> str:
     """通用医疗知识库检索。"""
     store = get_knowledge_store()
@@ -111,7 +174,12 @@ def medical_knowledge_search(query: str) -> str:
 
 
 TRIAGE_TOOLS = [search_symptom_guide, medical_knowledge_search, check_drug_interaction]
-APPOINTMENT_TOOLS = [query_appointment_slots, get_doctor_schedule, medical_knowledge_search]
+APPOINTMENT_TOOLS = [
+    query_appointment_slots,
+    get_doctor_schedule,
+    book_appointment_slot,
+    medical_knowledge_search,
+]
 INSURANCE_TOOLS = [check_insurance_coverage, medical_knowledge_search]
 DRUG_TOOLS = [check_drug_interaction, medical_knowledge_search]
 ALL_TOOLS = list(
@@ -152,11 +220,21 @@ def execute_tool_with_audit(
             duration_ms=int((time.perf_counter() - t0) * 1000),
             status="ok",
         )
-    except Exception as exc:
+    except ToolException as exc:
+        logger.warning("ToolException on %s: %s", name, exc)
         return ToolCallInfo(
             name=name,
             args=args,
-            result=f"工具执行失败：{exc}",
+            result=str(exc),
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            status="error",
+        )
+    except Exception as exc:
+        logger.warning("Tool %s validation/exec error: %s", name, exc)
+        return ToolCallInfo(
+            name=name,
+            args=args,
+            result=f"工具参数校验或执行异常（已安全降级）：{exc}",
             duration_ms=int((time.perf_counter() - t0) * 1000),
             status="error",
         )

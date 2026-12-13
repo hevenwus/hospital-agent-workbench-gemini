@@ -56,18 +56,19 @@
 
 ---
 
-### Phase 2：真实 HIS / 药典对接与医生端 HITL 闭环（第 3～4 周）
+### Phase 2：真实 HIS / 药典对接与医生端 HITL 闭环（已落地实现）
 
 **核心目标**：替换教学 Mock Tools，完成患者端与医生审方端权限隔离。
 
 1. **Python 生产级医疗 Tools 改造**
-   - 使用 LangChain `@tool` + Pydantic v2 `args_schema` 严格约束入参，使用 `httpx.AsyncClient` + `tenacity` 对接医院 HIS 挂号/排班接口及权威药品相互作用库（超时 3s + 幂等保护）。
-   - 工具异常时返回结构化降级提示（`ToolException` 捕获），严禁模型脑补号源或用药建议。
+   - [x] `backend/app/agents/tools.py` 为全量 7 个医疗工具补充 Pydantic v2 `args_schema` 强校验（含新增 `book_appointment_slot` 幂等挂号工具），`guardrails.py` 在高风险场景下自动拒绝挂号写入。
+   - [x] 新增 `backend/app/agents/his_client.py`：`httpx.Client` + `tenacity`（3 次重试、3s 超时）+ `Idempotency-Key` 幂等保护对接院内 HIS 挂号/排班与权威药品相互作用库；支持通过 `__timeout__` 触发模拟超时演练。
+   - [x] 工具异常捕获 `ToolException`，在 `execute_tool_with_audit` 中返回结构化降级提示（`status="error"`），严禁模型脑补号源或用药建议。
 2. **FastAPI RBAC 鉴权与独立医生审方台**
-   - 引入 OAuth2 / 院内 SSO / JWT 依赖注入（`Depends(require_doctor_role)`），严格隔离患者端对话与医生端 `/api/v1/hitl/decide` 接口。
-   - 建设独立医生审方队列（待审列表、SLA 超时告警、完整 `thread_id` 上下文与工具证据核查、签字留痕）。
+   - [x] 新增 `backend/app/auth.py`：基于 `hashlib.scrypt` + HMAC-SHA256 JWT 实现 `get_current_principal`（`401`）与 `require_doctor_role`（`403`），严格隔离患者端与医生端 `/api/v1/hitl/pending`、`/api/v1/hitl/history`、`/api/v1/hitl/session/{session_id}`、`/api/v1/hitl/decide` 接口；支持通过环境变量 `DOCTOR_PASSCODE` 或首次启动一次性声明机制设置医生口令。
+   - [x] 新增独立医生审方台路由 `/doctor`（`frontend/src/components/DoctorWorkbench.tsx` + `AuthContext.tsx` 内存态 Token），支持待审队列、SLA 倒计时/超时告警、完整 `thread_id` 会话与工具调用证据核查、签署批准 / 修改重生成 / 驳回及已审历史留痕，并通过 `sql/003_phase2_auth_his.sql` 升级数据库结构。
 
-**Phase 2 验收标准**：非医生角色调用 `/hitl/decide` 返回 `403`；HIS 模拟超时可自动触发重试并优雅降级。
+**Phase 2 验收标准**：非医生角色调用 `/api/v1/hitl/decide`（及审方队列接口）返回 `403`；未登录调用返回 `401`；HIS 模拟超时可自动触发重试并优雅降级返回结构化提示。
 
 ---
 

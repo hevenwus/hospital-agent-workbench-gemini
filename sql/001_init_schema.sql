@@ -5,21 +5,37 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 -- 1. HITL (Human-in-the-Loop) pending & resolved approval tickets
 CREATE TABLE IF NOT EXISTS hitl_pending (
-    token       TEXT PRIMARY KEY,
-    session_id  TEXT NOT NULL,
-    message     TEXT NOT NULL,
-    draft_reply TEXT NOT NULL,
-    agent_path  TEXT[] NOT NULL DEFAULT '{}',
-    risk_level  TEXT NOT NULL DEFAULT 'high',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    resolved_at TIMESTAMPTZ,
-    status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'modified')),
-    doctor_id   TEXT,
-    note        TEXT
+    token        TEXT PRIMARY KEY,
+    session_id   TEXT NOT NULL,
+    message      TEXT NOT NULL,
+    draft_reply  TEXT NOT NULL,
+    agent_path   TEXT[] NOT NULL DEFAULT '{}',
+    risk_level   TEXT NOT NULL DEFAULT 'high',
+    tool_calls   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sla_deadline TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '15 minutes'),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at  TIMESTAMPTZ,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'modified')),
+    doctor_id    TEXT,
+    note         TEXT
 );
+
+ALTER TABLE hitl_pending ADD COLUMN IF NOT EXISTS sla_deadline TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '15 minutes');
+ALTER TABLE hitl_pending ADD COLUMN IF NOT EXISTS tool_calls JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE hitl_pending ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_hitl_pending_status ON hitl_pending (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_hitl_pending_session ON hitl_pending (session_id);
+CREATE INDEX IF NOT EXISTS idx_hitl_pending_sla ON hitl_pending (status, sla_deadline ASC);
+
+CREATE TABLE IF NOT EXISTS staff_credentials (
+    role          TEXT PRIMARY KEY,
+    passcode_hash TEXT NOT NULL,
+    claimed_by    TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 -- 2. Medical Knowledge Base (Hybrid RAG: pgvector HNSW + PostgreSQL keyword GIN)
 CREATE TABLE IF NOT EXISTS medical_docs (

@@ -1,7 +1,16 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
-import { Loader2, RefreshCw, ShieldCheck, ShieldX } from "lucide-react";
+import {
+  ArrowRight,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldX,
+} from "lucide-react";
+import { useAuth } from "@/contexts/AuthContext";
 import { postHitl } from "@/lib/api";
 
 export function HitlPanel({
@@ -15,22 +24,28 @@ export function HitlPanel({
     agentPath?: string[]
   ) => void;
 }) {
-  const [doctorId, setDoctorId] = useState("DR-001");
+  const { role, userId, token: authToken } = useAuth();
   const [note, setNote] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isDoctor = role === "doctor" && Boolean(authToken);
+
   const decide = async (action: "approve" | "reject" | "modify") => {
+    if (!authToken) return;
     setLoading(true);
     setError(null);
     try {
-      const res = await postHitl({
-        hitl_token: token,
-        approved: action === "approve",
-        action,
-        doctor_id: doctorId.trim() || "DR-001",
-        note: note.trim() || null,
-      });
+      const res = await postHitl(
+        {
+          hitl_token: token,
+          approved: action === "approve",
+          action,
+          doctor_id: userId || "DR-001",
+          note: note.trim() || null,
+        },
+        authToken
+      );
       onDone(res.status, res.reply || undefined, res.agent_path);
     } catch (e) {
       setError(e instanceof Error ? e.message : "审批失败");
@@ -39,32 +54,57 @@ export function HitlPanel({
     }
   };
 
+  if (!isDoctor) {
+    return (
+      <div className="mt-3 rounded-xl border border-orange-200 bg-orange-50/80 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-orange-900">
+            <ShieldAlert className="h-4 w-4 text-orange-600" />
+            <span>Human-in-the-Loop · 已提交至医生审方队列</span>
+          </div>
+          <span className="rounded bg-orange-100 px-1.5 py-0.5 font-mono text-[10px] text-orange-800">
+            {token}
+          </span>
+        </div>
+        <p className="mt-1.5 text-xs text-slate-600">
+          该高风险建议已按医疗安全规范与患者端权限隔离，需执业医师在独立审方台核验工具证据并签名确认后生效。
+        </p>
+        <div className="mt-2.5 flex items-center justify-end">
+          <Link
+            href="/doctor"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-orange-700"
+          >
+            前往医生审方台处理
+            <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="mt-3 rounded-xl border border-orange-200 bg-orange-50/80 p-3">
-      <div className="mb-2 text-xs font-semibold text-orange-900">
-        Human-in-the-Loop · 医生审批（支持批准 / 修订重生成 / 驳回）
+      <div className="mb-2 flex items-center justify-between text-xs font-semibold text-orange-900">
+        <span>
+          Human-in-the-Loop · 执业医师审批（当前工号：{userId || "doctor"}）
+        </span>
+        <Link
+          href="/doctor"
+          className="text-[11px] font-medium text-hospital-700 hover:underline"
+        >
+          进入独立审方台 →
+        </Link>
       </div>
-      <div className="mb-2 grid gap-2 sm:grid-cols-2">
-        <label className="block text-[11px] text-slate-600">
-          医生工号
-          <input
-            className="mt-1 w-full rounded-lg border border-orange-200 bg-white px-2 py-1.5 text-sm outline-none focus:ring-2 focus:ring-orange-300"
-            value={doctorId}
-            onChange={(e) => setDoctorId(e.target.value)}
-            disabled={loading}
-          />
-        </label>
-        <label className="block text-[11px] text-slate-600">
-          审批备注 / 修改指导
-          <input
-            className="mt-1 w-full rounded-lg border border-orange-200 bg-white px-2 py-1.5 text-sm outline-none focus:ring-2 focus:ring-orange-300"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            disabled={loading}
-            placeholder="例如：补充提醒先查肝肾功能"
-          />
-        </label>
-      </div>
+      <label className="mb-2 block text-[11px] text-slate-600">
+        审批备注 / 修改指导
+        <input
+          className="mt-1 w-full rounded-lg border border-orange-200 bg-white px-2 py-1.5 text-sm outline-none focus:ring-2 focus:ring-orange-300"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          disabled={loading}
+          placeholder="例如：补充提醒先查肝肾功能"
+        />
+      </label>
       {error && <p className="mb-2 text-xs text-rose-600">{error}</p>}
       <div className="flex flex-wrap gap-2">
         <button

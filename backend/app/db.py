@@ -20,21 +20,37 @@ SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS hitl_pending (
-    token       TEXT PRIMARY KEY,
-    session_id  TEXT NOT NULL,
-    message     TEXT NOT NULL,
-    draft_reply TEXT NOT NULL,
-    agent_path  TEXT[] NOT NULL DEFAULT '{}',
-    risk_level  TEXT NOT NULL DEFAULT 'high',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    resolved_at TIMESTAMPTZ,
-    status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'modified')),
-    doctor_id   TEXT,
-    note        TEXT
+    token        TEXT PRIMARY KEY,
+    session_id   TEXT NOT NULL,
+    message      TEXT NOT NULL,
+    draft_reply  TEXT NOT NULL,
+    agent_path   TEXT[] NOT NULL DEFAULT '{}',
+    risk_level   TEXT NOT NULL DEFAULT 'high',
+    tool_calls   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sla_deadline TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '15 minutes'),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at  TIMESTAMPTZ,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'modified')),
+    doctor_id    TEXT,
+    note         TEXT
 );
+
+ALTER TABLE hitl_pending ADD COLUMN IF NOT EXISTS sla_deadline TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '15 minutes');
+ALTER TABLE hitl_pending ADD COLUMN IF NOT EXISTS tool_calls JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE hitl_pending ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_hitl_pending_status ON hitl_pending (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_hitl_pending_session ON hitl_pending (session_id);
+CREATE INDEX IF NOT EXISTS idx_hitl_pending_sla ON hitl_pending (status, sla_deadline ASC);
+
+CREATE TABLE IF NOT EXISTS staff_credentials (
+    role          TEXT PRIMARY KEY,
+    passcode_hash TEXT NOT NULL,
+    claimed_by    TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TABLE IF NOT EXISTS medical_docs (
     id          TEXT PRIMARY KEY,
@@ -272,15 +288,61 @@ def init_schema() -> bool:
     if pool is None:
         return False
     sql_text = _load_sql_file("001_init_schema.sql") or SCHEMA_SQL
+    phase2_sql = _load_sql_file("003_phase2_auth_his.sql")
     try:
         with pool.connection() as conn:
             ok = _run_sql_script(conn, sql_text, "init_schema(sql/001_init_schema.sql)")
+            if ok and phase2_sql:
+                ok = _run_sql_script(conn, phase2_sql, "init_schema(sql/003_phase2_auth_his.sql)")
     except Exception as e:
         logger.exception("init_schema failed: %s", e)
         return False
     if ok:
-        logger.info("Schema ready (hitl_pending, medical_docs, chat_sessions, audit_logs)")
+        logger.info(
+            "Schema ready (hitl_pending, staff_credentials, medical_docs, chat_sessions, audit_logs)"
+        )
     return ok
+
+
+def get_staff_credential(role: str = "doctor") -> dict[str, Any] | None:
+    pool = get_pool()
+    if pool is None:
+        return None
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT role, passcode_hash, claimed_by, created_at, updated_at
+                FROM staff_credentials
+                WHERE role = %s
+                """,
+                (role,),
+            ).fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("get_staff_credential failed: %s", e)
+        return None
+
+
+def claim_staff_credential(role: str, passcode_hash: str, claimed_by: str) -> bool:
+    pool = get_pool()
+    if pool is None:
+        return False
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO staff_credentials (role, passcode_hash, claimed_by)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (role) DO NOTHING
+                RETURNING role
+                """,
+                (role, passcode_hash, claimed_by),
+            ).fetchone()
+        return bool(row)
+    except Exception as e:
+        logger.warning("claim_staff_credential failed: %s", e)
+        return False
 
 
 def run_seed_sql() -> bool:

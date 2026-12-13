@@ -161,7 +161,11 @@ def _run_worker_locally(
                 risk_level,
             )
             tool_logs.append(tc_sched.model_dump())
-        pref_date = "2026-12-12" if "明天" in message else ("2026-12-11" if "今天" in message else None)
+        pref_date = (
+            "__timeout__"
+            if "__timeout__" in message
+            else ("2026-12-12" if "明天" in message else ("2026-12-11" if "今天" in message else None))
+        )
         tc_slots = execute_tool_with_audit(
             "query_appointment_slots",
             {"department": dept, "preferred_date": pref_date},

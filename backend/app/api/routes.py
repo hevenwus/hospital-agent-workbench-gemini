@@ -1,4 +1,4 @@
-"""HTTP routes for FastAPI backend (with SSE streaming, DB session index, and HITL queue)."""
+"""HTTP routes for FastAPI backend (SSE streaming, RBAC Auth, Doctor HITL Queue, HIS health)."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app import hitl_store
@@ -20,19 +20,33 @@ from app.agents.supervisor import (
     stream_hospital_agent,
 )
 from app.agents.traces import add_trace, list_traces
+from app.auth import (
+    AuthPrincipal,
+    authenticate_doctor,
+    claim_doctor_passcode,
+    create_access_token,
+    get_auth_status,
+    get_current_principal,
+    require_doctor_role,
+)
 from app.config import get_settings
-from app.db import list_chat_sessions, upsert_chat_session
+from app.db import list_audit_logs, list_chat_sessions, upsert_chat_session
 from app.models.schemas import (
+    AuthMeResponse,
+    AuthStatusResponse,
     ChatRequest,
     ChatResponse,
     ChatSessionSummary,
     ChatSessionsResponse,
+    DoctorAuthRequest,
     EvalReport,
     HealthResponse,
     HITLDecision,
     HITLResponse,
+    PatientSessionRequest,
     RiskLevel,
     SessionHistory,
+    TokenResponse,
     TraceRecord,
 )
 
@@ -55,6 +69,7 @@ def _persist_chat_outcome(
             draft_reply=result["reply"],
             agent_path=result.get("agent_path") or [],
             risk_level=result.get("risk_level", "high"),
+            tool_calls=result.get("tool_calls") or [],
         )
 
     upsert_chat_session(
@@ -100,7 +115,7 @@ async def health():
     settings = get_settings()
     return HealthResponse(
         status="healthy",
-        version="1.2.0",
+        version="2.0.0",
         env=settings.app_env,
         tracing_enabled=bool(settings.langchain_tracing_v2),
         llm_configured=settings.llm_configured,
@@ -120,6 +135,8 @@ async def health_detail():
         "use_pgvector_rag": settings.use_pgvector_rag,
         "llm_configured": settings.llm_configured,
         "fallback_llm_configured": settings.fallback_llm_configured,
+        "his_configured": settings.his_configured,
+        "his_timeout_seconds": settings.his_timeout_seconds,
         "rag_backend": store.backend,
         "rag_docs_count": store.doc_count,
         "traces_count": len(list_traces(50)),
@@ -131,6 +148,63 @@ async def health_detail():
     except Exception as e:
         detail["postgres"] = {"ok": False, "error": str(e)}
     return detail
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: RBAC Authentication Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/auth/status", response_model=AuthStatusResponse)
+async def auth_status():
+    return AuthStatusResponse(**get_auth_status())
+
+
+@router.post("/auth/doctor/claim", response_model=TokenResponse)
+async def auth_doctor_claim(req: DoctorAuthRequest):
+    principal = claim_doctor_passcode(req.doctor_id, req.passcode)
+    token, expires_in = create_access_token(subject=principal.sub, role="doctor")
+    return TokenResponse(
+        access_token=token,
+        role="doctor",
+        user_id=principal.sub,
+        expires_in=expires_in,
+    )
+
+
+@router.post("/auth/doctor/login", response_model=TokenResponse)
+async def auth_doctor_login(req: DoctorAuthRequest):
+    principal = authenticate_doctor(req.doctor_id, req.passcode)
+    token, expires_in = create_access_token(subject=principal.sub, role="doctor")
+    return TokenResponse(
+        access_token=token,
+        role="doctor",
+        user_id=principal.sub,
+        expires_in=expires_in,
+    )
+
+
+@router.post("/auth/patient/session", response_model=TokenResponse)
+async def auth_patient_session(req: PatientSessionRequest | None = None):
+    pid = (req.patient_id or "").strip() if req else ""
+    subject = pid or f"pat-{uuid.uuid4().hex[:8]}"
+    token, expires_in = create_access_token(subject=subject, role="patient")
+    return TokenResponse(
+        access_token=token,
+        role="patient",
+        user_id=subject,
+        expires_in=expires_in,
+    )
+
+
+@router.get("/auth/me", response_model=AuthMeResponse)
+async def auth_me(principal: AuthPrincipal = Depends(get_current_principal)):
+    return AuthMeResponse(user_id=principal.sub, role=principal.role, exp=principal.exp)
+
+
+# ---------------------------------------------------------------------------
+# Chat & Streaming Endpoints
+# ---------------------------------------------------------------------------
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -209,17 +283,67 @@ async def chat_stream(req: ChatRequest):
     )
 
 
+# ---------------------------------------------------------------------------
+# Phase 2: RBAC-Protected Doctor HITL Review Console Endpoints
+# ---------------------------------------------------------------------------
+
+
 @router.get("/hitl/pending")
-async def get_hitl_pending():
+async def get_hitl_pending(
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     return {"items": hitl_store.list_pending(50)}
 
 
+@router.get("/hitl/history")
+async def get_hitl_history(
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    return {"items": hitl_store.list_history(50)}
+
+
+@router.get("/hitl/session/{session_id}")
+async def get_hitl_session_evidence(
+    session_id: str,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    graph = get_hospital_graph()
+    config = {"configurable": {"thread_id": session_id}}
+    messages: list[dict] = []
+    try:
+        snap = graph.get_state(config)
+        if snap and snap.values:
+            for m in snap.values.get("messages") or []:
+                extra = getattr(m, "additional_kwargs", None) or {}
+                if extra.get("internal_worker"):
+                    continue
+                messages.append(
+                    {
+                        "type": getattr(m, "type", "unknown"),
+                        "content": getattr(m, "content", str(m)),
+                    }
+                )
+    except Exception:
+        messages = []
+
+    db_traces = [t for t in list_audit_logs(50) if t.get("session_id") == session_id]
+    if not db_traces:
+        db_traces = [
+            t.model_dump() for t in list_traces(50) if t.session_id == session_id
+        ]
+    return {"session_id": session_id, "messages": messages, "traces": db_traces}
+
+
 @router.post("/hitl/decide", response_model=HITLResponse)
-async def hitl_decide(decision: HITLDecision):
+async def hitl_decide(
+    decision: HITLDecision,
+    doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     pending = hitl_store.pop_pending(decision.hitl_token)
     if not pending:
         return HITLResponse(status="expired", reply=None, session_id="")
 
+    doctor_id = doctor.sub
     action = decision.action or ("approve" if decision.approved else "reject")
 
     if action == "modify":
@@ -232,19 +356,20 @@ async def hitl_decide(decision: HITLDecision):
         )
         final_reply = (
             regenerated["reply"]
-            + f"\n\n（已由医生 {decision.doctor_id} 指导修改并确认：{mod_note}）"
+            + f"\n\n（已由医生 {doctor_id} 指导修改并确认：{mod_note}）"
         )
         hitl_store.resolve(
             decision.hitl_token,
             status="modified",
-            doctor_id=decision.doctor_id,
+            doctor_id=doctor_id,
             note=mod_note,
+            pending_snapshot=pending,
         )
         add_trace(
             TraceRecord(
                 trace_id=f"tr-{uuid.uuid4().hex[:12]}",
                 session_id=pending["session_id"],
-                user_message=f"[HITL Modify] {pending['message']}",
+                user_message=f"[HITL Modify by {doctor_id}] {pending['message']}",
                 agent_path=["hitl_modify"] + (regenerated.get("agent_path") or []),
                 risk_level=RiskLevel(regenerated.get("risk_level", "high")),
                 requires_hitl=False,
@@ -268,12 +393,13 @@ async def hitl_decide(decision: HITLDecision):
         hitl_store.resolve(
             decision.hitl_token,
             status="rejected",
-            doctor_id=decision.doctor_id,
+            doctor_id=doctor_id,
             note=decision.note,
+            pending_snapshot=pending,
         )
         return HITLResponse(
             status="rejected",
-            reply=f"医生（{decision.doctor_id}）已拒绝该请求。"
+            reply=f"医生（{doctor_id}）已拒绝该请求。"
             + (f" 备注：{decision.note}" if decision.note else ""),
             session_id=pending["session_id"],
         )
@@ -281,17 +407,23 @@ async def hitl_decide(decision: HITLDecision):
     hitl_store.resolve(
         decision.hitl_token,
         status="approved",
-        doctor_id=decision.doctor_id,
+        doctor_id=doctor_id,
         note=decision.note,
+        pending_snapshot=pending,
     )
     return HITLResponse(
         status="approved",
         reply=pending["draft_reply"]
-        + f"\n\n（已由医生 {decision.doctor_id} 确认"
+        + f"\n\n（已由医生 {doctor_id} 确认"
         + (f"：{decision.note}" if decision.note else "")
         + "）",
         session_id=pending["session_id"],
     )
+
+
+# ---------------------------------------------------------------------------
+# Sessions, Traces & Eval Endpoints
+# ---------------------------------------------------------------------------
 
 
 @router.get("/sessions", response_model=ChatSessionsResponse)
@@ -312,7 +444,6 @@ async def get_sessions():
             ]
         )
 
-    # Fallback: derive recent sessions from trace buffer if PostgreSQL isn't active
     seen: dict[str, ChatSessionSummary] = {}
     for tr in list_traces(50):
         if tr.session_id not in seen:

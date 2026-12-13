@@ -50,7 +50,7 @@ export interface HITLDecision {
   hitl_token: string;
   approved: boolean;
   action?: "approve" | "reject" | "modify";
-  doctor_id: string;
+  doctor_id?: string | null;
   note?: string | null;
 }
 
@@ -61,6 +61,40 @@ export interface HITLResponse {
   agent_path?: string[];
   requires_hitl?: boolean;
   hitl_token?: string | null;
+}
+
+export interface HITLQueueItem {
+  token: string;
+  session_id: string;
+  message: string;
+  draft_reply: string;
+  agent_path: string[];
+  risk_level: RiskLevel;
+  tool_calls: ToolCallInfo[];
+  status: "pending" | "approved" | "rejected" | "modified";
+  sla_deadline?: string | null;
+  sla_remaining_seconds?: number | null;
+  sla_breached?: boolean;
+  doctor_id?: string | null;
+  note?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export type UserRole = "patient" | "doctor" | "admin";
+
+export interface AuthStatus {
+  doctor_passcode_configured: boolean;
+  doctor_claimed: boolean;
+  requires_claim: boolean;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: "bearer";
+  role: UserRole;
+  user_id: string;
+  expires_in: number;
 }
 
 export interface HealthResponse {

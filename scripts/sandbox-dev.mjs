@@ -94,9 +94,98 @@ const DRUG_PAIRS = [
 ];
 
 const hitlMap = new Map();
+const hitlHistory = [];
 const sessionMap = new Map();
 const sessionMetaMap = new Map();
 const traces = [];
+const staffCredentials = new Map();
+const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString("hex");
+const SLA_MINUTES = Math.max(1, Number(process.env.HITL_SLA_MINUTES || 15));
+
+function b64uEncode(buf) {
+  return Buffer.from(buf).toString("base64url");
+}
+
+function b64uDecode(str) {
+  return Buffer.from(str, "base64url");
+}
+
+function jwtSecret() {
+  return (process.env.AUTH_JWT_SECRET || "").trim() || EPHEMERAL_JWT_SECRET;
+}
+
+function hashPasscode(passcode) {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(passcode, salt, 32, { N: 16384, r: 8, p: 1 });
+  return `scrypt$16384$8$1$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+
+function verifyPasscode(passcode, stored) {
+  try {
+    const [algo, nS, rS, pS, saltHex, hashHex] = String(stored).split("$");
+    if (algo !== "scrypt") return false;
+    const derived = crypto.scryptSync(passcode, Buffer.from(saltHex, "hex"), 32, {
+      N: Number(nS),
+      r: Number(rS),
+      p: Number(pS),
+    });
+    return crypto.timingSafeEqual(derived, Buffer.from(hashHex, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+function createToken(sub, role, ttl = 8 * 3600) {
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + ttl;
+  const header = b64uEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64uEncode(JSON.stringify({ sub, role, iat: now, exp, jti: crypto.randomBytes(8).toString("hex") }));
+  const sig = b64uEncode(crypto.createHmac("sha256", jwtSecret()).update(`${header}.${payload}`).digest());
+  return { token: `${header}.${payload}.${sig}`, expiresIn: ttl, exp };
+}
+
+function parseBearer(req) {
+  const raw = req.headers["authorization"] || "";
+  if (!raw.toLowerCase().startsWith("bearer ")) return null;
+  const tok = raw.slice(7).trim();
+  const parts = tok.split(".");
+  if (parts.length !== 3) return null;
+  const [h, p, s] = parts;
+  const expected = b64uEncode(crypto.createHmac("sha256", jwtSecret()).update(`${h}.${p}`).digest());
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(s), Buffer.from(expected))) return null;
+    const payload = JSON.parse(b64uDecode(p).toString("utf-8"));
+    if ((payload.exp || 0) < Math.floor(Date.now() / 1000)) return null;
+    if (!payload.sub || !["patient", "doctor", "admin"].includes(payload.role)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function requireDoctor(req, res) {
+  const principal = parseBearer(req);
+  if (!principal) {
+    sendJson(res, 401, { detail: "缺少或无效的 Bearer 身份凭证，请先登录。" });
+    return null;
+  }
+  if (principal.role !== "doctor" && principal.role !== "admin") {
+    sendJson(res, 403, { detail: "权限不足：需要执业医师角色（doctor role），患者无权访问医生审方接口。" });
+    return null;
+  }
+  return principal;
+}
+
+function enrichSla(item) {
+  const deadlineMs = Date.parse(item.sla_deadline || "") || Date.now() + SLA_MINUTES * 60000;
+  const remaining = Math.floor((deadlineMs - Date.now()) / 1000);
+  return {
+    ...item,
+    sla_deadline: new Date(deadlineMs).toISOString(),
+    sla_remaining_seconds: remaining,
+    sla_breached: remaining <= 0,
+  };
+}
 
 const MERMAID = `flowchart TD
   START([用户输入]) --> GUARD[Layer 1: 输入风控护栏]
@@ -203,11 +292,17 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
         lines.push(sched);
       }
       const pref = message.includes("明天") ? "2026-12-12" : message.includes("今天") ? "2026-12-11" : null;
-      const slots = SLOTS[dept] || [];
-      const filtered = pref ? slots.filter((s) => s.includes(pref)) : slots;
-      const slotRes = `${dept}${pref ? ` 在 ${pref} 附近` : ""}可用时段：${(filtered.length ? filtered : slots).join(", ")}`;
-      toolCalls.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: pref }, result: slotRes, duration_ms: 1, status: "ok" });
-      lines.push(slotRes);
+      if (message.includes("__timeout__")) {
+        const errMsg = "【HIS 系统降级提示】HIS 号源服务暂不可用（已重试3次，超时阈值 3.0s）。当前无法获取实时号源，请勿编造号源，请稍后重试或致电医院导诊台。";
+        toolCalls.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: "__timeout__" }, result: errMsg, duration_ms: 12, status: "error" });
+        lines.push(errMsg);
+      } else {
+        const slots = SLOTS[dept] || [];
+        const filtered = pref ? slots.filter((s) => s.includes(pref)) : slots;
+        const slotRes = `${dept}${pref ? ` 在 ${pref} 附近` : ""}可用时段：${(filtered.length ? filtered : slots).join(", ")}`;
+        toolCalls.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: pref }, result: slotRes, duration_ms: 1, status: "ok" });
+        lines.push(slotRes);
+      }
       parts.push(`【预约信息】\n${lines.join("\n")}`);
     } else if (w === "insurance") {
       const insType = message.includes("居民医保") ? "居民医保" : "职工医保";
@@ -313,7 +408,7 @@ function createPreviewServer() {
     if (req.method === "GET" && p === "/api/v1/health") {
       return sendJson(res, 200, {
         status: "healthy",
-        version: "1.2.0",
+        version: "2.0.0",
         env: process.env.APP_ENV || "development",
         tracing_enabled: process.env.LANGCHAIN_TRACING_V2 === "true",
         llm_configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim() || process.env.FALLBACK_LLM_API_KEY?.trim()),
@@ -325,10 +420,70 @@ function createPreviewServer() {
       return sendJson(res, 200, {
         app_env: process.env.APP_ENV || "development",
         checkpointer: "memory",
+        his_configured: Boolean(process.env.HIS_API_BASE_URL?.trim()),
+        his_timeout_seconds: Number(process.env.HIS_TIMEOUT_SECONDS || 3),
         rag_backend: "keyword",
         rag_docs_count: DOCS.length,
         traces_count: traces.length,
       });
+    }
+
+    if (req.method === "GET" && p === "/api/v1/auth/status") {
+      const envConfigured = Boolean((process.env.DOCTOR_PASSCODE || "").trim());
+      const claimed = staffCredentials.has("doctor");
+      return sendJson(res, 200, {
+        doctor_passcode_configured: envConfigured,
+        doctor_claimed: claimed,
+        requires_claim: !envConfigured && !claimed,
+      });
+    }
+
+    if (req.method === "POST" && p === "/api/v1/auth/doctor/claim") {
+      if ((process.env.DOCTOR_PASSCODE || "").trim()) {
+        return sendJson(res, 409, { detail: "环境变量已配置 DOCTOR_PASSCODE，请直接登录。" });
+      }
+      if (staffCredentials.has("doctor")) {
+        return sendJson(res, 409, { detail: "医生审方口令已被认领设置，请使用既有口令登录。" });
+      }
+      const body = await readJson(req);
+      const docId = String(body.doctor_id || "").trim();
+      const passcode = String(body.passcode || "");
+      if (!docId || passcode.length < 6) {
+        return sendJson(res, 400, { detail: "医生工号不能为空且口令不少于 6 位。" });
+      }
+      staffCredentials.set("doctor", { passcodeHash: hashPasscode(passcode), claimedBy: docId });
+      const { token, expiresIn } = createToken(docId, "doctor");
+      return sendJson(res, 200, { access_token: token, token_type: "bearer", role: "doctor", user_id: docId, expires_in: expiresIn });
+    }
+
+    if (req.method === "POST" && p === "/api/v1/auth/doctor/login") {
+      const body = await readJson(req);
+      const docId = String(body.doctor_id || "").trim();
+      const passcode = String(body.passcode || "");
+      if (!docId || !passcode) return sendJson(res, 400, { detail: "医生工号与口令不能为空" });
+      const envPass = (process.env.DOCTOR_PASSCODE || "").trim();
+      if (envPass) {
+        if (passcode !== envPass) return sendJson(res, 401, { detail: "医生审方口令不正确。" });
+      } else {
+        const cred = staffCredentials.get("doctor");
+        if (!cred) return sendJson(res, 401, { detail: "尚未设置医生审方口令，请先完成首次口令认领。" });
+        if (!verifyPasscode(passcode, cred.passcodeHash)) return sendJson(res, 401, { detail: "医生审方口令不正确。" });
+      }
+      const { token, expiresIn } = createToken(docId, "doctor");
+      return sendJson(res, 200, { access_token: token, token_type: "bearer", role: "doctor", user_id: docId, expires_in: expiresIn });
+    }
+
+    if (req.method === "POST" && p === "/api/v1/auth/patient/session") {
+      const body = await readJson(req);
+      const pid = String(body.patient_id || "").trim() || `pat-${crypto.randomBytes(4).toString("hex")}`;
+      const { token, expiresIn } = createToken(pid, "patient");
+      return sendJson(res, 200, { access_token: token, token_type: "bearer", role: "patient", user_id: pid, expires_in: expiresIn });
+    }
+
+    if (req.method === "GET" && p === "/api/v1/auth/me") {
+      const principal = parseBearer(req);
+      if (!principal) return sendJson(res, 401, { detail: "缺少或无效的 Bearer 身份凭证" });
+      return sendJson(res, 200, { user_id: principal.sub, role: principal.role, exp: principal.exp });
     }
 
     if (req.method === "POST" && p === "/api/v1/chat") {
@@ -342,7 +497,18 @@ function createPreviewServer() {
       const latency = Date.now() - t0;
       const traceId = `tr-${crypto.randomBytes(6).toString("hex")}`;
       if (out.requires_hitl && out.hitl_token) {
-        hitlMap.set(out.hitl_token, { token: out.hitl_token, session_id: sessionId, message, draft_reply: out.reply, risk_level: out.risk_level, created_at: new Date().toISOString(), status: "pending" });
+        hitlMap.set(out.hitl_token, {
+          token: out.hitl_token,
+          session_id: sessionId,
+          message,
+          draft_reply: out.reply,
+          agent_path: out.agent_path || [],
+          risk_level: out.risk_level,
+          tool_calls: out.tool_calls || [],
+          sla_deadline: new Date(Date.now() + SLA_MINUTES * 60000).toISOString(),
+          created_at: new Date().toISOString(),
+          status: "pending",
+        });
       }
       history.push({ type: "human", content: message }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
@@ -377,7 +543,18 @@ function createPreviewServer() {
       const traceId = `tr-${crypto.randomBytes(6).toString("hex")}`;
 
       if (out.requires_hitl && out.hitl_token) {
-        hitlMap.set(out.hitl_token, { token: out.hitl_token, session_id: sessionId, message, draft_reply: out.reply, risk_level: out.risk_level, created_at: new Date().toISOString(), status: "pending" });
+        hitlMap.set(out.hitl_token, {
+          token: out.hitl_token,
+          session_id: sessionId,
+          message,
+          draft_reply: out.reply,
+          agent_path: out.agent_path || [],
+          risk_level: out.risk_level,
+          tool_calls: out.tool_calls || [],
+          sla_deadline: new Date(Date.now() + SLA_MINUTES * 60000).toISOString(),
+          created_at: new Date().toISOString(),
+          status: "pending",
+        });
       }
       history.push({ type: "human", content: message }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
@@ -418,25 +595,48 @@ function createPreviewServer() {
     }
 
     if (req.method === "GET" && p === "/api/v1/hitl/pending") {
-      return sendJson(res, 200, { items: Array.from(hitlMap.values()) });
+      if (!requireDoctor(req, res)) return;
+      const items = Array.from(hitlMap.values()).map(enrichSla).sort((a, b) => a.sla_remaining_seconds - b.sla_remaining_seconds);
+      return sendJson(res, 200, { items });
+    }
+
+    if (req.method === "GET" && p === "/api/v1/hitl/history") {
+      if (!requireDoctor(req, res)) return;
+      return sendJson(res, 200, { items: hitlHistory.slice(0, 50) });
+    }
+
+    if (req.method === "GET" && p.startsWith("/api/v1/hitl/session/")) {
+      if (!requireDoctor(req, res)) return;
+      const sid = decodeURIComponent(p.replace("/api/v1/hitl/session/", ""));
+      return sendJson(res, 200, {
+        session_id: sid,
+        messages: sessionMap.get(sid) || [],
+        traces: traces.filter((t) => t.session_id === sid).slice(0, 20),
+      });
     }
 
     if (req.method === "POST" && p === "/api/v1/hitl/decide") {
+      const doctor = requireDoctor(req, res);
+      if (!doctor) return;
       const body = await readJson(req);
       const pending = hitlMap.get(body.hitl_token);
       if (!pending) return sendJson(res, 200, { status: "expired", reply: null, session_id: "" });
       hitlMap.delete(body.hitl_token);
+      const doctorId = doctor.sub;
       const action = body.action || (body.approved ? "approve" : "reject");
       if (action === "modify") {
         const note = body.note?.trim() || "请补充线下就医提醒并谨慎用药。";
         const regen = runAgent(pending.message, pending.session_id, null, sessionMap.get(pending.session_id) || [], note);
-        const reply = `${regen.reply}\n\n（已由医生 ${body.doctor_id} 指导修改并确认：${note}）`;
+        const reply = `${regen.reply}\n\n（已由医生 ${doctorId} 指导修改并确认：${note}）`;
+        hitlHistory.unshift({ ...pending, status: "modified", doctor_id: doctorId, note, resolved_at: new Date().toISOString() });
         return sendJson(res, 200, { status: "modified", reply, session_id: pending.session_id, agent_path: ["hitl_modify", ...regen.agent_path], requires_hitl: false });
       }
       if (action === "reject") {
-        return sendJson(res, 200, { status: "rejected", reply: `医生（${body.doctor_id}）已拒绝该请求。${body.note ? ` 备注：${body.note}` : ""}`, session_id: pending.session_id });
+        hitlHistory.unshift({ ...pending, status: "rejected", doctor_id: doctorId, note: body.note || null, resolved_at: new Date().toISOString() });
+        return sendJson(res, 200, { status: "rejected", reply: `医生（${doctorId}）已拒绝该请求。${body.note ? ` 备注：${body.note}` : ""}`, session_id: pending.session_id });
       }
-      return sendJson(res, 200, { status: "approved", reply: `${pending.draft_reply}\n\n（已由医生 ${body.doctor_id} 确认${body.note ? `：${body.note}` : ""}）`, session_id: pending.session_id });
+      hitlHistory.unshift({ ...pending, status: "approved", doctor_id: doctorId, note: body.note || null, resolved_at: new Date().toISOString() });
+      return sendJson(res, 200, { status: "approved", reply: `${pending.draft_reply}\n\n（已由医生 ${doctorId} 确认${body.note ? `：${body.note}` : ""}）`, session_id: pending.session_id });
     }
 
     if (req.method === "GET" && p === "/api/v1/sessions") {

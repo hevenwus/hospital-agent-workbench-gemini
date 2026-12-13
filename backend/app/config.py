@@ -58,6 +58,28 @@ class Settings(BaseSettings):
 
     hitl_enabled: bool = Field(True, alias="HITL_ENABLED")
     hitl_auto_approve: bool = Field(False, alias="HITL_AUTO_APPROVE")
+    hitl_sla_minutes: int = Field(15, alias="HITL_SLA_MINUTES")
+
+    his_api_base_url: str | None = Field(None, alias="HIS_API_BASE_URL")
+    his_api_token: str | None = Field(None, alias="HIS_API_TOKEN")
+    his_timeout_seconds: float = Field(3.0, alias="HIS_TIMEOUT_SECONDS")
+
+    drug_db_api_base_url: str | None = Field(None, alias="DRUG_DB_API_BASE_URL")
+    drug_db_api_key: str | None = Field(None, alias="DRUG_DB_API_KEY")
+
+    doctor_passcode: str | None = Field(None, alias="DOCTOR_PASSCODE")
+    auth_jwt_secret: str | None = Field(None, alias="AUTH_JWT_SECRET")
+    cors_origins: str = Field(
+        "http://localhost:3000,http://127.0.0.1:3000", alias="CORS_ORIGINS"
+    )
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def his_configured(self) -> bool:
+        return bool(self.his_api_base_url and self.his_api_base_url.strip())
 
     @property
     def is_production(self) -> bool:

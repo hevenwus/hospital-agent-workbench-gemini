@@ -1,7 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { FlaskConical, Hospital } from "lucide-react";
+import { FlaskConical, Hospital, Stethoscope } from "lucide-react";
 import { ChatPanel } from "@/components/ChatPanel";
 import { HealthStatus } from "@/components/HealthStatus";
 import { SessionSidebar } from "@/components/SessionSidebar";
@@ -148,6 +149,13 @@ export default function HomePage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <Link
+            href="/doctor"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1.5 text-xs font-medium text-orange-800 hover:bg-orange-100"
+          >
+            <Stethoscope className="h-3.5 w-3.5 text-orange-600" />
+            <span className="hidden sm:inline">医生审方台</span>
+          </Link>
           <button
             type="button"
             onClick={() => setToolsOpen(true)}
