@@ -16,7 +16,7 @@ export function SessionSidebar({
   onNew: () => void;
 }) {
   return (
-    <aside className="flex h-full w-full flex-col border-r border-slate-200 bg-white">
+    <aside className="flex h-full w-full flex-col bg-white">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
           <MessagesSquare className="h-4 w-4 text-hospital-600" />

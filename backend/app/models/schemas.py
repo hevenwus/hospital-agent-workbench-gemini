@@ -290,3 +290,141 @@ class DoctorDutyUpdateRequest(BaseModel):
     duty_status: DutyStatus
     consultation_room: str | None = Field(default=None, max_length=64)
 
+
+class PatientVisitRecord(BaseModel):
+    visit_id: str
+    visit_date: str = Field(..., min_length=4, max_length=32)
+    department: str = Field(..., min_length=1, max_length=64)
+    doctor_name: str = Field(default="值班医师", max_length=64)
+    chief_complaint: str = Field(..., min_length=1, max_length=500)
+    diagnosis: str = Field(..., min_length=1, max_length=300)
+    treatment_plan: str = Field(default="", max_length=800)
+
+
+class PatientRecord(BaseModel):
+    patient_id: str
+    mrn: str
+    name: str
+    gender: Literal["男", "女", "未知"] = "未知"
+    age: int = Field(default=0, ge=0, le=130)
+    medical_history: list[str] = Field(default_factory=list)
+    allergies: list[str] = Field(default_factory=list)
+    visits: list[PatientVisitRecord] = Field(default_factory=list)
+    notes: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class PatientRecordsResponse(BaseModel):
+    patients: list[PatientRecord] = Field(default_factory=list)
+    total: int = 0
+
+
+class PatientVisitCreate(BaseModel):
+    visit_date: str | None = Field(default=None, max_length=32)
+    department: str = Field(..., min_length=1, max_length=64)
+    doctor_name: str = Field(default="接诊医师", max_length=64)
+    chief_complaint: str = Field(..., min_length=1, max_length=500)
+    diagnosis: str = Field(..., min_length=1, max_length=300)
+    treatment_plan: str = Field(default="", max_length=800)
+
+
+class PatientRecordCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=40)
+    mrn: str | None = Field(default=None, max_length=40)
+    gender: Literal["男", "女", "未知"] = "未知"
+    age: int = Field(default=35, ge=0, le=130)
+    medical_history: list[str] = Field(default_factory=list)
+    allergies: list[str] = Field(default_factory=list)
+    notes: str | None = Field(default=None, max_length=500)
+    initial_visit: PatientVisitCreate | None = None
+
+
+class PatientRecordUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=40)
+    gender: Literal["男", "女", "未知"] | None = None
+    age: int | None = Field(default=None, ge=0, le=130)
+    medical_history: list[str] | None = None
+    allergies: list[str] | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+
+MdtUrgency = Literal["routine", "urgent", "emergency"]
+MdtInviteStatus = Literal["pending", "accepted", "completed", "declined"]
+
+
+class MdtInviteRequest(BaseModel):
+    patient_id: str | None = Field(default=None, max_length=64)
+    patient_summary: str = Field(default="疑难多学科联动评估", min_length=1, max_length=400)
+    reason: str = Field(default="请协助多学科联合会诊并评估协同诊疗方案", min_length=1, max_length=500)
+    urgency: MdtUrgency = "urgent"
+
+
+class MdtTimelineEvent(BaseModel):
+    event_id: str
+    event_type: Literal["dispatched", "status_changed", "minutes_saved"]
+    status: MdtInviteStatus
+    actor: str
+    note: str = ""
+    timestamp: str
+
+
+class MdtInvitationRecord(BaseModel):
+    invite_id: str
+    doctor_id: str
+    doctor_name: str
+    doctor_title: str = ""
+    department: str
+    consultation_room: str = ""
+    patient_id: str | None = None
+    patient_summary: str
+    reason: str
+    urgency: MdtUrgency = "urgent"
+    status: MdtInviteStatus = "pending"
+    invited_by: str = "工作台分诊台"
+    responded_at: str | None = None
+    completed_at: str | None = None
+    response_seconds: int | None = None
+    consultation_minutes: str = ""
+    minutes_author: str | None = None
+    minutes_updated_at: str | None = None
+    timeline: list[MdtTimelineEvent] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class MdtInvitationsResponse(BaseModel):
+    invitations: list[MdtInvitationRecord] = Field(default_factory=list)
+    total: int = 0
+
+
+class MdtInviteStatusUpdate(BaseModel):
+    status: MdtInviteStatus
+    note: str | None = Field(default=None, max_length=400)
+
+
+class MdtMinutesUpdate(BaseModel):
+    consultation_minutes: str = Field(..., min_length=1, max_length=3000)
+    mark_completed: bool = False
+
+
+class PatientReportSummary(BaseModel):
+    total_visits: int = 0
+    departments_visited: list[str] = Field(default_factory=list)
+    latest_visit_date: str | None = None
+    has_allergies: bool = False
+    allergy_alert: str = "无明确药物/食物过敏"
+    medical_history_count: int = 0
+    related_mdt_count: int = 0
+
+
+class PatientReportExport(BaseModel):
+    report_id: str
+    exported_at: str
+    version: str = "3.0.0"
+    patient: PatientRecord
+    summary: PatientReportSummary
+    mdt_consultations: list[MdtInvitationRecord] = Field(default_factory=list)
+    markdown_summary: str
+
+

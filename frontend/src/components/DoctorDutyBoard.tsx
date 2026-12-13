@@ -2,8 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  BellRing,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  FileText,
   Loader2,
   MapPin,
   RefreshCw,
@@ -13,11 +18,22 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { getDoctorSchedules, updateDoctorDutyStatus } from "@/lib/api";
+import {
+  getDoctorSchedules,
+  listMdtInvitations,
+  saveMdtMinutes,
+  sendMdtInvitation,
+  updateDoctorDutyStatus,
+  updateMdtInvitationStatus,
+} from "@/lib/api";
 import type {
   DoctorDutyRecord,
   DoctorScheduleBoardResponse,
   DutyStatus,
+  MdtInvitationRecord,
+  MdtInviteStatus,
+  MdtUrgency,
+  PatientRecord,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -73,15 +89,39 @@ function formatShortTime(iso?: string) {
   }
 }
 
+const MDT_URGENCY_LABELS: Record<MdtUrgency, string> = {
+  routine: "常规会诊",
+  urgent: "加急会诊",
+  emergency: "急诊绿色通道",
+};
+
+const MDT_STATUS_LABELS: Record<MdtInviteStatus, string> = {
+  pending: "待响应",
+  accepted: "已接收会诊",
+  completed: "已完成会诊",
+  declined: "已婉拒",
+};
+
+function formatDurationSec(seconds?: number | null) {
+  if (seconds == null || !Number.isFinite(seconds)) return "—";
+  const sec = Math.max(0, Math.round(seconds));
+  if (sec < 60) return `${sec}秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min}分${rem}秒` : `${min}分钟`;
+}
+
 export function DoctorDutyBoard({
   recommendedDepartment,
   recommendedDoctor,
+  activePatient,
   doctorToken,
   onSelectDoctor,
   compact = false,
 }: {
   recommendedDepartment?: string | null;
   recommendedDoctor?: string | null;
+  activePatient?: PatientRecord | null;
   doctorToken?: string | null;
   onSelectDoctor?: (doctor: DoctorDutyRecord) => void;
   compact?: boolean;
@@ -96,6 +136,26 @@ export function DoctorDutyBoard({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
+  // MDT consultation invitation state
+  const [mdtInvitations, setMdtInvitations] = useState<MdtInvitationRecord[]>(
+    []
+  );
+  const [invitingDocId, setInvitingDocId] = useState<string | null>(null);
+  const [updatingInviteId, setUpdatingInviteId] = useState<string | null>(null);
+  const [savingMinutesId, setSavingMinutesId] = useState<string | null>(null);
+  const [mdtUrgency, setMdtUrgency] = useState<MdtUrgency>("urgent");
+  const [mdtReasonInput, setMdtReasonInput] = useState("");
+  const [mdtPanelOpen, setMdtPanelOpen] = useState(false);
+  const [mdtStatusFilter, setMdtStatusFilter] = useState<
+    "all" | MdtInviteStatus
+  >("all");
+  const [expandedInviteId, setExpandedInviteId] = useState<string | null>(null);
+  const [minutesDrafts, setMinutesDrafts] = useState<Record<string, string>>({});
+  const [minutesCompleteFlags, setMinutesCompleteFlags] = useState<
+    Record<string, boolean>
+  >({});
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
   const fetchBoard = useCallback(async (silent = false) => {
     if (silent) {
       setRefreshing(true);
@@ -104,8 +164,15 @@ export function DoctorDutyBoard({
     }
     setError(null);
     try {
-      const data = await getDoctorSchedules();
+      const [data, mdtRes] = await Promise.all([
+        getDoctorSchedules(),
+        listMdtInvitations({ limit: 30 }).catch(() => ({
+          invitations: [],
+          total: 0,
+        })),
+      ]);
       setBoard(data);
+      setMdtInvitations(mdtRes.invitations || []);
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载医生值班排班失败");
     } finally {
@@ -131,9 +198,16 @@ export function DoctorDutyBoard({
 
   useEffect(() => {
     if (!statusNotice) return;
-    const t = window.setTimeout(() => setStatusNotice(null), 4500);
+    const t = window.setTimeout(() => setStatusNotice(null), 5000);
     return () => window.clearTimeout(t);
   }, [statusNotice]);
+
+  useEffect(() => {
+    const hasPending = mdtInvitations.some((x) => x.status === "pending");
+    if (!mdtPanelOpen || !hasPending) return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, [mdtPanelOpen, mdtInvitations]);
 
   const handleStatusChange = async (
     doctor: DoctorDutyRecord,
@@ -170,6 +244,116 @@ export function DoctorDutyBoard({
     }
   };
 
+  const handleQuickMdtInvite = async (doctor: DoctorDutyRecord) => {
+    if (!doctor.accepts_mdt || invitingDocId) return;
+    setInvitingDocId(doctor.doctor_id);
+    setError(null);
+    try {
+      const patientSummary = activePatient
+        ? `${activePatient.name}（${activePatient.mrn}，${activePatient.gender}/${activePatient.age}岁）· 病史：${
+            activePatient.medical_history.slice(0, 2).join("、") || "无"
+          }${
+            activePatient.allergies.length > 0
+              ? ` · 过敏：${activePatient.allergies.join("、")}`
+              : ""
+          }`
+        : recommendedDepartment
+        ? `${recommendedDepartment}协同会诊评估患者`
+        : "院内疑难病例多学科联动评估";
+
+      const defaultReason = recommendedDepartment
+        ? `分诊匹配「${recommendedDepartment}」，申请 ${doctor.name}（${doctor.department}）参与院内 MDT 多学科联合会诊。`
+        : `申请 ${doctor.name}（${doctor.department} · ${doctor.consultation_room}）参与院内多学科联合会诊评估。`;
+
+      const created = await sendMdtInvitation(
+        doctor.doctor_id,
+        {
+          patient_id: activePatient?.patient_id || null,
+          patient_summary: patientSummary,
+          reason: mdtReasonInput.trim() || defaultReason,
+          urgency: mdtUrgency,
+        },
+        doctorToken
+      );
+      setMdtInvitations((prev) => [created, ...prev]);
+      setExpandedInviteId(created.invite_id);
+      setMdtPanelOpen(true);
+      setStatusNotice(
+        `已一键发送院内 MDT 邀请至 ${created.doctor_name}（${created.department} · ${created.consultation_room}），单号 ${created.invite_id}`
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "发送 MDT 会诊邀请失败");
+    } finally {
+      setInvitingDocId(null);
+    }
+  };
+
+  const handleMdtStatusChange = async (
+    inviteId: string,
+    nextStatus: MdtInviteStatus
+  ) => {
+    if (!doctorToken || updatingInviteId) return;
+    setUpdatingInviteId(inviteId);
+    setError(null);
+    try {
+      const updated = await updateMdtInvitationStatus(
+        inviteId,
+        nextStatus,
+        doctorToken
+      );
+      setMdtInvitations((prev) =>
+        prev.map((inv) => (inv.invite_id === updated.invite_id ? updated : inv))
+      );
+      setStatusNotice(
+        `MDT 邀请 ${updated.invite_id} 已更新为「${MDT_STATUS_LABELS[updated.status]}」`
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "更新 MDT 会诊状态失败");
+    } finally {
+      setUpdatingInviteId(null);
+    }
+  };
+
+  const handleSaveMinutes = async (inv: MdtInvitationRecord) => {
+    if (!doctorToken || savingMinutesId) return;
+    const draft = (
+      minutesDrafts[inv.invite_id] ??
+      inv.consultation_minutes ??
+      ""
+    ).trim();
+    if (!draft) {
+      setError("请填写会诊纪要后再保存");
+      return;
+    }
+    const markCompleted = Boolean(minutesCompleteFlags[inv.invite_id]);
+    setSavingMinutesId(inv.invite_id);
+    setError(null);
+    try {
+      const updated = await saveMdtMinutes(
+        inv.invite_id,
+        {
+          consultation_minutes: draft,
+          mark_completed: markCompleted,
+        },
+        doctorToken
+      );
+      setMdtInvitations((prev) =>
+        prev.map((item) =>
+          item.invite_id === updated.invite_id ? updated : item
+        )
+      );
+      setStatusNotice(
+        markCompleted
+          ? `已保存 ${updated.invite_id} 会诊纪要并标记会诊完成`
+          : `已记录 ${updated.invite_id} 多学科会诊纪要`
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存会诊纪要失败");
+    } finally {
+      setSavingMinutesId(null);
+    }
+  };
+
   const doctors = board?.doctors || [];
   const departments = board?.departments || [];
 
@@ -184,6 +368,38 @@ export function DoctorDutyBoard({
     }
     return { total: doctors.length, onDuty, consulting, mdt };
   }, [doctors]);
+
+  const mdtTrackingStats = useMemo(() => {
+    let pending = 0;
+    let accepted = 0;
+    let completed = 0;
+    let declined = 0;
+    let respSum = 0;
+    let respCount = 0;
+    for (const inv of mdtInvitations) {
+      if (inv.status === "pending") pending += 1;
+      else if (inv.status === "accepted") accepted += 1;
+      else if (inv.status === "completed") completed += 1;
+      else if (inv.status === "declined") declined += 1;
+      if (typeof inv.response_seconds === "number") {
+        respSum += inv.response_seconds;
+        respCount += 1;
+      }
+    }
+    return {
+      total: mdtInvitations.length,
+      pending,
+      accepted,
+      completed,
+      declined,
+      avgResponseSeconds: respCount ? Math.round(respSum / respCount) : null,
+    };
+  }, [mdtInvitations]);
+
+  const filteredMdtInvitations = useMemo(() => {
+    if (mdtStatusFilter === "all") return mdtInvitations;
+    return mdtInvitations.filter((x) => x.status === mdtStatusFilter);
+  }, [mdtInvitations, mdtStatusFilter]);
 
   const filteredDoctors = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -380,6 +596,385 @@ export function DoctorDutyBoard({
             ))}
           </select>
         </div>
+
+        {/* MDT Quick Config & Invitation Log Bar */}
+        <div className="space-y-2 border-t border-slate-200/80 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
+              <BellRing className="h-3.5 w-3.5 text-indigo-600" />
+              <span className="font-medium text-slate-800">MDT 紧急度：</span>
+              <select
+                value={mdtUrgency}
+                onChange={(e) => setMdtUrgency(e.target.value as MdtUrgency)}
+                aria-label="MDT 会诊紧急度"
+                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 outline-none focus:border-indigo-400"
+              >
+                <option value="routine">常规会诊</option>
+                <option value="urgent">加急会诊</option>
+                <option value="emergency">急诊绿色通道</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMdtPanelOpen((v) => !v)}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 tabular-nums hover:bg-slate-100"
+            >
+              <span>
+                会诊追踪与纪要 ({mdtTrackingStats.total}
+                {mdtTrackingStats.pending > 0
+                  ? ` · 待响应 ${mdtTrackingStats.pending}`
+                  : ""}
+                )
+              </span>
+              {mdtPanelOpen ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </button>
+          </div>
+
+          <input
+            type="text"
+            value={mdtReasonInput}
+            onChange={(e) => setMdtReasonInput(e.target.value)}
+            placeholder={
+              activePatient
+                ? `MDT 事由（已关联 ${activePatient.name} ${activePatient.mrn}，留空自动生成）`
+                : "填写 MDT 会诊事由/摘要（选填，留空可一键快捷发送）"
+            }
+            aria-label="MDT 会诊邀请事由"
+            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-400"
+          />
+
+          {mdtPanelOpen && (
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
+              {/* Real-time MDT Response Telemetry Strip & Status Filter */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2 text-[11px] tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-500">
+                  <span>待响应 {mdtTrackingStats.pending}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>已接收 {mdtTrackingStats.accepted}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>已完成 {mdtTrackingStats.completed}</span>
+                  {mdtTrackingStats.avgResponseSeconds !== null && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        平均响应{" "}
+                        {formatDurationSec(mdtTrackingStats.avgResponseSeconds)}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div
+                  role="tablist"
+                  aria-label="按会诊响应状态筛选"
+                  className="flex flex-wrap items-center gap-1"
+                >
+                  {(
+                    [
+                      { value: "all", label: "全部" },
+                      { value: "pending", label: "待响应" },
+                      { value: "accepted", label: "会诊中" },
+                      { value: "completed", label: "已完成" },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.value}
+                      type="button"
+                      role="tab"
+                      aria-selected={mdtStatusFilter === tab.value}
+                      onClick={() => setMdtStatusFilter(tab.value)}
+                      className={cn(
+                        "shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        mdtStatusFilter === tab.value
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-600 hover:bg-slate-100"
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
+                {filteredMdtInvitations.length === 0 ? (
+                  <div className="py-4 text-center text-[11px] text-slate-400">
+                    {mdtInvitations.length === 0
+                      ? "暂无已发送的院内 MDT 会诊邀请，可点击下方支持 MDT 医生卡片的一键邀请按钮发起。"
+                      : "当前状态筛选下暂无 MDT 会诊邀请。"}
+                  </div>
+                ) : (
+                  filteredMdtInvitations.map((inv) => {
+                    const isExpanded = expandedInviteId === inv.invite_id;
+                    const createdMs = Date.parse(inv.created_at || "");
+                    const liveWaitSec =
+                      inv.status === "pending" && Number.isFinite(createdMs)
+                        ? Math.max(0, Math.round((nowTick - createdMs) / 1000))
+                        : null;
+                    const step2Done = inv.status !== "pending";
+                    const step3Done = inv.status === "completed";
+                    const minutesValue =
+                      minutesDrafts[inv.invite_id] ??
+                      inv.consultation_minutes ??
+                      "";
+                    const markCompleted =
+                      minutesCompleteFlags[inv.invite_id] ?? false;
+
+                    return (
+                      <div
+                        key={inv.invite_id}
+                        className="border-b border-slate-100 pb-2 text-[11px] last:border-b-0 last:pb-0"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1 tabular-nums">
+                          <span className="font-medium text-slate-900">
+                            {inv.doctor_name} · {inv.department}
+                          </span>
+                          <span className="text-[10px] text-slate-500">
+                            {MDT_URGENCY_LABELS[inv.urgency]} ·{" "}
+                            <span
+                              className={cn(
+                                "font-medium",
+                                inv.status === "accepted" ||
+                                  inv.status === "completed"
+                                  ? "text-emerald-700"
+                                  : inv.status === "declined"
+                                  ? "text-rose-700"
+                                  : "text-indigo-700"
+                              )}
+                            >
+                              {MDT_STATUS_LABELS[inv.status]}
+                            </span>
+                          </span>
+                        </div>
+
+                        {/* Real-time 3-step progress indicator */}
+                        <div className="mt-1.5 grid grid-cols-3 gap-1 text-[10px] tabular-nums">
+                          <div className="border-t-2 border-indigo-500 pt-1 text-slate-700">
+                            1. 已派发 {formatShortTime(inv.created_at)}
+                          </div>
+                          <div
+                            className={cn(
+                              "border-t-2 pt-1",
+                              inv.status === "declined"
+                                ? "border-rose-500 text-rose-700"
+                                : step2Done
+                                ? "border-emerald-500 text-emerald-700"
+                                : "border-slate-200 text-slate-400"
+                            )}
+                          >
+                            {inv.status === "declined"
+                              ? `2. 已婉拒 ${formatShortTime(inv.responded_at || undefined)}`
+                              : step2Done
+                              ? `2. 已响应 (${formatDurationSec(inv.response_seconds)})`
+                              : `2. 等待响应 (${formatDurationSec(liveWaitSec)})`}
+                          </div>
+                          <div
+                            className={cn(
+                              "border-t-2 pt-1",
+                              step3Done
+                                ? "border-emerald-600 text-emerald-800"
+                                : "border-slate-200 text-slate-400"
+                            )}
+                          >
+                            {step3Done
+                              ? `3. 已完成 ${formatShortTime(inv.completed_at || undefined)}`
+                              : "3. 待结案纪要"}
+                          </div>
+                        </div>
+
+                        <div className="mt-1 text-[10px] text-slate-600">
+                          {inv.patient_summary}
+                        </div>
+
+                        {inv.consultation_minutes && !isExpanded && (
+                          <div className="mt-1 line-clamp-1 text-[10px] text-slate-700">
+                            <span className="font-medium text-hospital-700">
+                              会诊纪要：
+                            </span>
+                            {inv.consultation_minutes}
+                          </div>
+                        )}
+
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] tabular-nums text-slate-400">
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3" />
+                            {inv.invite_id} · 发起人：{inv.invited_by}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {doctorToken && inv.status === "pending" && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={updatingInviteId === inv.invite_id}
+                                  onClick={() =>
+                                    void handleMdtStatusChange(
+                                      inv.invite_id,
+                                      "accepted"
+                                    )
+                                  }
+                                  className="shrink-0 whitespace-nowrap font-medium text-emerald-700 hover:underline disabled:opacity-60"
+                                >
+                                  接收会诊
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingInviteId === inv.invite_id}
+                                  onClick={() =>
+                                    void handleMdtStatusChange(
+                                      inv.invite_id,
+                                      "declined"
+                                    )
+                                  }
+                                  className="shrink-0 whitespace-nowrap font-medium text-rose-600 hover:underline disabled:opacity-60"
+                                >
+                                  婉拒
+                                </button>
+                              </>
+                            )}
+                            {doctorToken && inv.status === "accepted" && (
+                              <button
+                                type="button"
+                                disabled={updatingInviteId === inv.invite_id}
+                                onClick={() =>
+                                  void handleMdtStatusChange(
+                                    inv.invite_id,
+                                    "completed"
+                                  )
+                                }
+                                className="shrink-0 whitespace-nowrap font-medium text-emerald-700 hover:underline disabled:opacity-60"
+                              >
+                                标记完成
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedInviteId((prev) =>
+                                  prev === inv.invite_id ? null : inv.invite_id
+                                )
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-indigo-700 hover:underline"
+                            >
+                              <FileText className="h-3 w-3" />
+                              {isExpanded ? "收起纪要" : "响应轨迹与纪要"}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Expanded Response Timeline & Consultation Minutes Panel */}
+                        {isExpanded && (
+                          <div className="mt-2 space-y-2 border-t border-slate-100 pt-2 text-[11px]">
+                            <div className="text-[10px] text-slate-600">
+                              <span className="font-medium text-slate-700">
+                                会诊事由：
+                              </span>
+                              {inv.reason}
+                            </div>
+
+                            {inv.timeline && inv.timeline.length > 0 && (
+                              <div className="space-y-1">
+                                <div className="text-[10px] font-semibold text-slate-700">
+                                  实时响应轨迹 ({inv.timeline.length})
+                                </div>
+                                <div className="space-y-1 border-t border-slate-100 pt-1">
+                                  {inv.timeline.map((evt) => (
+                                    <div
+                                      key={evt.event_id}
+                                      className="flex items-start justify-between gap-2 text-[10px] tabular-nums text-slate-600"
+                                    >
+                                      <span className="min-w-0">
+                                        <span className="font-medium text-slate-800">
+                                          {evt.actor}
+                                        </span>
+                                        {" · "}
+                                        {evt.note}
+                                      </span>
+                                      <span className="shrink-0 text-slate-400">
+                                        {formatShortTime(evt.timestamp)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="space-y-1.5 border-t border-slate-100 pt-1.5">
+                              <div className="flex items-center justify-between text-[10px] tabular-nums">
+                                <span className="font-semibold text-slate-700">
+                                  MDT 会诊纪要记录
+                                </span>
+                                {inv.minutes_author && inv.minutes_updated_at && (
+                                  <span className="text-slate-400">
+                                    {inv.minutes_author} ·{" "}
+                                    {formatShortTime(inv.minutes_updated_at)}
+                                  </span>
+                                )}
+                              </div>
+
+                              {doctorToken ? (
+                                <div className="space-y-1.5">
+                                  <textarea
+                                    rows={3}
+                                    value={minutesValue}
+                                    onChange={(e) =>
+                                      setMinutesDrafts((prev) => ({
+                                        ...prev,
+                                        [inv.invite_id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="录入多学科联合会诊结论、用药/检查调整建议及随访计划…"
+                                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] text-slate-800 outline-none focus:border-indigo-400 focus:bg-white"
+                                  />
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-slate-600">
+                                      <input
+                                        type="checkbox"
+                                        checked={markCompleted}
+                                        onChange={(e) =>
+                                          setMinutesCompleteFlags((prev) => ({
+                                            ...prev,
+                                            [inv.invite_id]: e.target.checked,
+                                          }))
+                                        }
+                                        className="h-3 w-3 rounded border-slate-300 text-indigo-600"
+                                      />
+                                      保存纪要并标记会诊完成
+                                    </label>
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        savingMinutesId === inv.invite_id
+                                      }
+                                      onClick={() => void handleSaveMinutes(inv)}
+                                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-slate-900 px-2.5 py-1 text-[10px] font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                                    >
+                                      {savingMinutesId === inv.invite_id && (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      )}
+                                      保存会诊纪要
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="whitespace-pre-wrap rounded-md bg-slate-50 px-2.5 py-2 text-[11px] leading-relaxed text-slate-700">
+                                  {inv.consultation_minutes ||
+                                    "会诊医师尚未录入正式纪要（请登录医生审方台记录会诊意见）。"}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {statusNotice && (
@@ -511,17 +1106,34 @@ export function DoctorDutyBoard({
                   </div>
                 </div>
 
-                {/* Patient / Triage quick select action */}
-                {onSelectDoctor && (
-                  <div className="mt-3 flex justify-end border-t border-slate-100 pt-2.5">
-                    <button
-                      type="button"
-                      onClick={() => onSelectDoctor(doc)}
-                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-hospital-200 bg-hospital-50 px-2.5 py-1 text-[11px] font-medium text-hospital-700 transition-colors hover:bg-hospital-100"
-                    >
-                      <Send className="h-3 w-3" />
-                      向分诊/预约助手咨询该医生
-                    </button>
+                {/* Quick Triage & One-Click MDT Consultation Actions */}
+                {(onSelectDoctor || doc.accepts_mdt) && (
+                  <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 pt-2.5">
+                    {doc.accepts_mdt && (
+                      <button
+                        type="button"
+                        disabled={invitingDocId === doc.doctor_id}
+                        onClick={() => void handleQuickMdtInvite(doc)}
+                        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100 disabled:opacity-60"
+                      >
+                        {invitingDocId === doc.doctor_id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <BellRing className="h-3 w-3" />
+                        )}
+                        一键发送 MDT 会诊邀请
+                      </button>
+                    )}
+                    {onSelectDoctor && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectDoctor(doc)}
+                        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-hospital-200 bg-hospital-50 px-2.5 py-1 text-[11px] font-medium text-hospital-700 transition-colors hover:bg-hospital-100"
+                      >
+                        <Send className="h-3 w-3" />
+                        向分诊/预约助手咨询该医生
+                      </button>
+                    )}
                   </div>
                 )}
 

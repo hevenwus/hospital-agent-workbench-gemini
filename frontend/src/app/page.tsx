@@ -2,14 +2,27 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CalendarClock, FlaskConical, Hospital, Stethoscope } from "lucide-react";
+import {
+  CalendarClock,
+  ClipboardList,
+  FlaskConical,
+  Hospital,
+  MessagesSquare,
+  Stethoscope,
+} from "lucide-react";
 import { ChatPanel } from "@/components/ChatPanel";
 import { DoctorDutyBoard } from "@/components/DoctorDutyBoard";
 import { HealthStatus } from "@/components/HealthStatus";
+import { PatientRecordsPanel } from "@/components/PatientRecordsPanel";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { WorkbenchToolsModal } from "@/components/WorkbenchToolsModal";
 import { getSession, listSessions } from "@/lib/api";
-import type { ChatMessage, DoctorDutyRecord, SessionSummary } from "@/lib/types";
+import type {
+  ChatMessage,
+  DoctorDutyRecord,
+  PatientRecord,
+  SessionSummary,
+} from "@/lib/types";
 import { cn, uid } from "@/lib/utils";
 
 type Store = Record<string, ChatMessage[]>;
@@ -21,6 +34,8 @@ export default function HomePage() {
   const [store, setStore] = useState<Store>({});
   const [activeId, setActiveId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [leftTab, setLeftTab] = useState<"sessions" | "records">("sessions");
+  const [activePatient, setActivePatient] = useState<PatientRecord | null>(null);
   const [dutyBoardOpen, setDutyBoardOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [externalDraft, setExternalDraft] = useState<{
@@ -226,14 +241,68 @@ export default function HomePage() {
 
       <div className="relative flex min-h-0 flex-1">
         <div
-          className={`${sidebarOpen ? "block" : "hidden"} w-64 shrink-0 lg:block`}
+          className={`${
+            sidebarOpen ? "flex" : "hidden"
+          } w-72 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex xl:w-80`}
         >
-          <SessionSidebar
-            sessions={sessions}
-            activeId={activeId}
-            onSelect={(id) => void handleSelectSession(id)}
-            onNew={onNew}
-          />
+          <div
+            role="tablist"
+            aria-label="左侧工作台模块切换"
+            className="grid shrink-0 grid-cols-2 gap-1 border-b border-slate-200 bg-slate-50/70 p-1.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "sessions"}
+              onClick={() => setLeftTab("sessions")}
+              className={cn(
+                "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors",
+                leftTab === "sessions"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              <MessagesSquare className="h-3.5 w-3.5 text-hospital-600" />
+              问诊会话
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "records"}
+              onClick={() => setLeftTab("records")}
+              className={cn(
+                "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors",
+                leftTab === "records"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              <ClipboardList className="h-3.5 w-3.5 text-hospital-600" />
+              病历档案
+            </button>
+          </div>
+
+          <div className="min-h-0 flex-1">
+            {leftTab === "sessions" ? (
+              <SessionSidebar
+                sessions={sessions}
+                activeId={activeId}
+                onSelect={(id) => void handleSelectSession(id)}
+                onNew={onNew}
+              />
+            ) : (
+              <PatientRecordsPanel
+                activePatientId={activePatient?.patient_id || null}
+                onSelectPatient={(p) => setActivePatient(p)}
+                onLinkToChat={(p) => {
+                  setActivePatient(p);
+                  if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                    setSidebarOpen(false);
+                  }
+                }}
+              />
+            )}
+          </div>
         </div>
         <main className="min-w-0 flex-1">
           <ChatPanel
@@ -243,6 +312,8 @@ export default function HomePage() {
             onSessionMeta={onSessionMeta}
             externalDraft={externalDraft}
             onConsumeExternalDraft={() => setExternalDraft(null)}
+            activePatient={activePatient}
+            onClearActivePatient={() => setActivePatient(null)}
           />
         </main>
         {dutyBoardOpen && (
@@ -251,6 +322,7 @@ export default function HomePage() {
               compact
               recommendedDepartment={triageMatch.department}
               recommendedDoctor={triageMatch.doctor}
+              activePatient={activePatient}
               onSelectDoctor={handleSelectDoctorFromBoard}
             />
           </aside>

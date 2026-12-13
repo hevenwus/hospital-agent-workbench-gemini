@@ -11,7 +11,18 @@ import type {
   HITLDecision,
   HITLQueueItem,
   HITLResponse,
+  MdtInvitationRecord,
+  MdtInvitationsResponse,
+  MdtInviteRequest,
+  MdtInviteStatus,
+  MdtMinutesUpdate,
   MetricsResponse,
+  PatientRecord,
+  PatientRecordCreate,
+  PatientRecordsResponse,
+  PatientRecordUpdate,
+  PatientReportExport,
+  PatientVisitCreate,
   RemoteSessionSummary,
   SessionHistory,
   TokenResponse,
@@ -261,6 +272,105 @@ export function updateDoctorDutyStatus(
     `/api/v1/doctors/${encodeURIComponent(doctorId)}/status`,
     {
       method: "PATCH",
+      body: JSON.stringify(body),
+    },
+    token
+  );
+}
+
+export function listPatients(q?: string, limit = 100) {
+  const qs = new URLSearchParams();
+  if (q && q.trim()) qs.set("q", q.trim());
+  qs.set("limit", String(limit));
+  return request<PatientRecordsResponse>(`/api/v1/patients?${qs.toString()}`);
+}
+
+export function createPatient(body: PatientRecordCreate) {
+  return request<PatientRecord>("/api/v1/patients", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function updatePatient(patientId: string, body: PatientRecordUpdate) {
+  return request<PatientRecord>(
+    `/api/v1/patients/${encodeURIComponent(patientId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export function addPatientVisit(patientId: string, body: PatientVisitCreate) {
+  return request<PatientRecord>(
+    `/api/v1/patients/${encodeURIComponent(patientId)}/visits`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export function exportPatientReport(patientId: string) {
+  return request<PatientReportExport>(
+    `/api/v1/patients/${encodeURIComponent(patientId)}/export?format=json`
+  );
+}
+
+export function listMdtInvitations(params?: {
+  doctor_id?: string;
+  status?: string;
+  limit?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.doctor_id) qs.set("doctor_id", params.doctor_id);
+  if (params?.status && params.status !== "all") qs.set("status", params.status);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return request<MdtInvitationsResponse>(`/api/v1/mdt/invitations${suffix}`);
+}
+
+export function sendMdtInvitation(
+  doctorId: string,
+  body: MdtInviteRequest,
+  token?: string | null
+) {
+  return request<MdtInvitationRecord>(
+    `/api/v1/doctors/${encodeURIComponent(doctorId)}/mdt-invite`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    token
+  );
+}
+
+export function updateMdtInvitationStatus(
+  inviteId: string,
+  status: MdtInviteStatus,
+  token: string,
+  note?: string | null
+) {
+  return request<MdtInvitationRecord>(
+    `/api/v1/mdt/invitations/${encodeURIComponent(inviteId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ status, ...(note ? { note } : {}) }),
+    },
+    token
+  );
+}
+
+export function saveMdtMinutes(
+  inviteId: string,
+  body: MdtMinutesUpdate,
+  token: string
+) {
+  return request<MdtInvitationRecord>(
+    `/api/v1/mdt/invitations/${encodeURIComponent(inviteId)}/minutes`,
+    {
+      method: "POST",
       body: JSON.stringify(body),
     },
     token

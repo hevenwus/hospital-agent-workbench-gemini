@@ -300,3 +300,134 @@ export interface DoctorScheduleBoardResponse {
   refreshed_at: string;
 }
 
+export interface PatientVisitRecord {
+  visit_id: string;
+  visit_date: string;
+  department: string;
+  doctor_name: string;
+  chief_complaint: string;
+  diagnosis: string;
+  treatment_plan: string;
+}
+
+export interface PatientRecord {
+  patient_id: string;
+  mrn: string;
+  name: string;
+  gender: "男" | "女" | "未知";
+  age: number;
+  medical_history: string[];
+  allergies: string[];
+  visits: PatientVisitRecord[];
+  notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PatientRecordsResponse {
+  patients: PatientRecord[];
+  total: number;
+}
+
+export interface PatientVisitCreate {
+  visit_date?: string | null;
+  department: string;
+  doctor_name?: string;
+  chief_complaint: string;
+  diagnosis: string;
+  treatment_plan?: string;
+}
+
+export interface PatientRecordCreate {
+  name: string;
+  mrn?: string | null;
+  gender: "男" | "女" | "未知";
+  age: number;
+  medical_history: string[];
+  allergies: string[];
+  notes?: string | null;
+  initial_visit?: PatientVisitCreate | null;
+}
+
+export interface PatientRecordUpdate {
+  name?: string;
+  gender?: "男" | "女" | "未知";
+  age?: number;
+  medical_history?: string[];
+  allergies?: string[];
+  notes?: string | null;
+}
+
+export type MdtUrgency = "routine" | "urgent" | "emergency";
+export type MdtInviteStatus = "pending" | "accepted" | "completed" | "declined";
+
+export interface MdtInviteRequest {
+  patient_id?: string | null;
+  patient_summary: string;
+  reason: string;
+  urgency: MdtUrgency;
+}
+
+export interface MdtTimelineEvent {
+  event_id: string;
+  event_type: "dispatched" | "status_changed" | "minutes_saved";
+  status: MdtInviteStatus;
+  actor: string;
+  note: string;
+  timestamp: string;
+}
+
+export interface MdtInvitationRecord {
+  invite_id: string;
+  doctor_id: string;
+  doctor_name: string;
+  doctor_title: string;
+  department: string;
+  consultation_room: string;
+  patient_id?: string | null;
+  patient_summary: string;
+  reason: string;
+  urgency: MdtUrgency;
+  status: MdtInviteStatus;
+  invited_by: string;
+  responded_at?: string | null;
+  completed_at?: string | null;
+  response_seconds?: number | null;
+  consultation_minutes?: string;
+  minutes_author?: string | null;
+  minutes_updated_at?: string | null;
+  timeline?: MdtTimelineEvent[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MdtInvitationsResponse {
+  invitations: MdtInvitationRecord[];
+  total: number;
+}
+
+export interface MdtMinutesUpdate {
+  consultation_minutes: string;
+  mark_completed?: boolean;
+}
+
+export interface PatientReportSummary {
+  total_visits: number;
+  departments_visited: string[];
+  latest_visit_date?: string | null;
+  has_allergies: boolean;
+  allergy_alert: string;
+  medical_history_count: number;
+  related_mdt_count: number;
+}
+
+export interface PatientReportExport {
+  report_id: string;
+  exported_at: string;
+  version: string;
+  patient: PatientRecord;
+  summary: PatientReportSummary;
+  mdt_consultations: MdtInvitationRecord[];
+  markdown_summary: string;
+}
+

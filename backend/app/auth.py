@@ -142,6 +142,17 @@ def get_current_principal(
     return decode_access_token(credentials.credentials)
 
 
+def get_optional_principal(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> AuthPrincipal | None:
+    if credentials is None or not credentials.credentials:
+        return None
+    try:
+        return decode_access_token(credentials.credentials)
+    except HTTPException:
+        return None
+
+
 def require_doctor_role(
     principal: AuthPrincipal = Depends(get_current_principal),
 ) -> AuthPrincipal:

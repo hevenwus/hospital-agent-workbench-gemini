@@ -156,6 +156,110 @@ const SCHEDULES = [
 
 const doctorDutyOverrides = new Map();
 
+const patientRecordsMap = new Map([
+  [
+    "PAT-202601",
+    {
+      patient_id: "PAT-202601",
+      mrn: "MRN-20260101",
+      name: "陈建国",
+      gender: "男",
+      age: 61,
+      medical_history: ["冠心病（支架术后2年）", "2型糖尿病（10年）", "高脂血症"],
+      allergies: ["青霉素类过敏（皮疹）"],
+      visits: [
+        {
+          visit_id: "VIS-1001",
+          visit_date: "2026-11-28",
+          department: "心内科",
+          doctor_name: "李明",
+          chief_complaint: "活动后偶发胸闷心悸1周",
+          diagnosis: "稳定性冠心病",
+          treatment_plan: "阿司匹林 100mg qd + 瑞舒伐他汀；拟评估冠脉造影复查（造影前需暂停二甲双胍）。",
+        },
+        {
+          visit_id: "VIS-1002",
+          visit_date: "2026-10-14",
+          department: "普通内科",
+          doctor_name: "王华",
+          chief_complaint: "空腹血糖波动，复查糖化血红蛋白",
+          diagnosis: "2型糖尿病血糖控制欠佳",
+          treatment_plan: "二甲双胍缓释片 0.5g bid，监测肾功能 eGFR。",
+        },
+      ],
+      notes: "长期服用阿司匹林及二甲双胍，造影或影像增强检查前注意双胍暂停窗口。",
+      created_at: "2026-10-14T08:30:00+00:00",
+      updated_at: "2026-11-28T10:15:00+00:00",
+    },
+  ],
+  [
+    "PAT-202602",
+    {
+      patient_id: "PAT-202602",
+      mrn: "MRN-20260102",
+      name: "李敏",
+      gender: "女",
+      age: 44,
+      medical_history: ["支气管哮喘", "胃食管反流病"],
+      allergies: ["阿司匹林不耐受（诱发哮喘）", "磺胺类过敏"],
+      visits: [
+        {
+          visit_id: "VIS-2001",
+          visit_date: "2026-12-03",
+          department: "消化内科",
+          doctor_name: "陈静",
+          chief_complaint: "餐后反酸烧心伴上腹隐痛2周",
+          diagnosis: "反流性食管炎",
+          treatment_plan: "质子泵抑制剂规律抑酸4周，避免非甾体抗炎药（NSAIDs）。",
+        },
+      ],
+      notes: "NSAIDs 类镇痛药禁用，需注意呼吸道与消化道症状交叉。",
+      created_at: "2026-11-10T09:00:00+00:00",
+      updated_at: "2026-12-03T14:20:00+00:00",
+    },
+  ],
+  [
+    "PAT-202603",
+    {
+      patient_id: "PAT-202603",
+      mrn: "MRN-20260103",
+      name: "王芳",
+      gender: "女",
+      age: 56,
+      medical_history: ["高血压3级", "偏头痛", "慢性肾病2期"],
+      allergies: ["含碘造影剂轻度过敏（荨麻疹）"],
+      visits: [
+        {
+          visit_id: "VIS-3001",
+          visit_date: "2026-12-06",
+          department: "神经内科",
+          doctor_name: "张敏",
+          chief_complaint: "反复搏动性头痛伴轻度眩晕3天",
+          diagnosis: "偏头痛急性发作期 / 高血压相关性头痛",
+          treatment_plan: "完善血压监测及头颅平扫 MRI（避免含碘造影剂），必要时申请神经-心内 MDT 评估。",
+        },
+      ],
+      notes: "需优先选择非碘造影检查，慎用肾毒性药物。",
+      created_at: "2026-12-01T11:00:00+00:00",
+      updated_at: "2026-12-06T16:10:00+00:00",
+    },
+  ],
+]);
+const mdtInvitations = [];
+
+function cleanClinicalTags(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    const cleaned = redactPii(String(raw || "")).redactedText.trim().slice(0, 80);
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
 function getDutyBoard(department = "", status = "") {
   const deptQ = String(department || "").trim();
   const statusQ = String(status || "").trim();
@@ -1074,9 +1178,10 @@ function createPreviewServer() {
       history.push({ type: "human", content: safeUserMsg }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
       if (!sessionMetaMap.has(sessionId)) {
-        sessionMetaMap.set(sessionId, { session_id: sessionId, title: safeUserMsg.slice(0, 22), patient_id: null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+        sessionMetaMap.set(sessionId, { session_id: sessionId, title: safeUserMsg.slice(0, 22), patient_id: body.patient_id || null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
       } else {
         const meta = sessionMetaMap.get(sessionId);
+        if (body.patient_id) meta.patient_id = body.patient_id;
         meta.last_risk = out.risk_level;
         meta.updated_at = new Date().toISOString();
       }
@@ -1129,9 +1234,10 @@ function createPreviewServer() {
       history.push({ type: "human", content: safeUserMsg }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
       if (!sessionMetaMap.has(sessionId)) {
-        sessionMetaMap.set(sessionId, { session_id: sessionId, title: safeUserMsg.slice(0, 22), patient_id: null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+        sessionMetaMap.set(sessionId, { session_id: sessionId, title: safeUserMsg.slice(0, 22), patient_id: body.patient_id || null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
       } else {
         const meta = sessionMetaMap.get(sessionId);
+        if (body.patient_id) meta.patient_id = body.patient_id;
         meta.last_risk = out.risk_level;
         meta.updated_at = new Date().toISOString();
       }
@@ -1331,6 +1437,404 @@ function createPreviewServer() {
       });
       const updated = getDutyBoard().find((d) => d.doctor_id === doctorId);
       return sendJson(res, 200, updated);
+    }
+
+    if (req.method === "GET" && p === "/api/v1/patients") {
+      const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || 100) || 100));
+      let items = Array.from(patientRecordsMap.values()).sort((a, b) =>
+        String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+      );
+      if (q) {
+        items = items.filter((r) => {
+          const visitBlob = (r.visits || [])
+            .map((v) => `${v.department || ""} ${v.doctor_name || ""} ${v.chief_complaint || ""} ${v.diagnosis || ""} ${v.treatment_plan || ""}`)
+            .join(" ");
+          const hay = [
+            r.patient_id,
+            r.mrn,
+            r.name,
+            ...(r.medical_history || []),
+            ...(r.allergies || []),
+            r.notes || "",
+            visitBlob,
+          ]
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(q);
+        });
+      }
+      const sliced = items.slice(0, limit);
+      return sendJson(res, 200, { patients: sliced, total: sliced.length });
+    }
+
+    if (req.method === "POST" && p === "/api/v1/patients") {
+      const body = await readJson(req);
+      const name = String(body.name || "").trim();
+      if (!name) return sendJson(res, 400, { detail: "患者姓名不能为空" });
+      const nowIso = new Date().toISOString();
+      const patientId = `PAT-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      const mrn =
+        String(body.mrn || "").trim() ||
+        `MRN-${nowIso.slice(0, 10).replace(/-/g, "")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+      for (const existing of patientRecordsMap.values()) {
+        if (String(existing.mrn || "").toLowerCase() === mrn.toLowerCase()) {
+          return sendJson(res, 409, { detail: `病历号 ${mrn} 已存在` });
+        }
+      }
+      const visits = [];
+      if (body.initial_visit && typeof body.initial_visit === "object") {
+        const iv = body.initial_visit;
+        const dept = String(iv.department || "").trim();
+        const cc = redactPii(String(iv.chief_complaint || "")).redactedText.trim();
+        const dx = redactPii(String(iv.diagnosis || "")).redactedText.trim();
+        if (dept && cc && dx) {
+          visits.push({
+            visit_id: `VIS-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+            visit_date: String(iv.visit_date || "").trim() || nowIso.slice(0, 10),
+            department: dept,
+            doctor_name: String(iv.doctor_name || "接诊医师").trim() || "接诊医师",
+            chief_complaint: cc,
+            diagnosis: dx,
+            treatment_plan: redactPii(String(iv.treatment_plan || "")).redactedText.trim(),
+          });
+        }
+      }
+      const gender = ["男", "女", "未知"].includes(body.gender) ? body.gender : "未知";
+      const age = Math.max(0, Math.min(130, Number.isFinite(Number(body.age)) ? Math.trunc(Number(body.age)) : 35));
+      const record = {
+        patient_id: patientId,
+        mrn,
+        name: name.slice(0, 40),
+        gender,
+        age,
+        medical_history: cleanClinicalTags(body.medical_history),
+        allergies: cleanClinicalTags(body.allergies),
+        visits,
+        notes: String(body.notes || "").trim()
+          ? redactPii(String(body.notes)).redactedText.trim().slice(0, 500)
+          : null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      patientRecordsMap.set(patientId, record);
+      return sendJson(res, 200, record);
+    }
+
+    if (req.method === "POST" && p.startsWith("/api/v1/patients/") && p.endsWith("/visits")) {
+      const pid = decodeURIComponent(p.replace("/api/v1/patients/", "").replace("/visits", ""));
+      const target =
+        patientRecordsMap.get(pid) ||
+        Array.from(patientRecordsMap.values()).find((r) => r.mrn === pid);
+      if (!target) return sendJson(res, 404, { detail: `未找到患者病历档案：${pid}` });
+      const body = await readJson(req);
+      const dept = String(body.department || "").trim();
+      const cc = redactPii(String(body.chief_complaint || "")).redactedText.trim();
+      const dx = redactPii(String(body.diagnosis || "")).redactedText.trim();
+      if (!dept || !cc || !dx) {
+        return sendJson(res, 400, { detail: "就诊科室、主诉与诊断不能为空" });
+      }
+      const nowIso = new Date().toISOString();
+      const visit = {
+        visit_id: `VIS-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        visit_date: String(body.visit_date || "").trim() || nowIso.slice(0, 10),
+        department: dept,
+        doctor_name: String(body.doctor_name || "接诊医师").trim() || "接诊医师",
+        chief_complaint: cc,
+        diagnosis: dx,
+        treatment_plan: redactPii(String(body.treatment_plan || "")).redactedText.trim(),
+      };
+      target.visits = [visit, ...(target.visits || [])];
+      target.updated_at = nowIso;
+      return sendJson(res, 200, target);
+    }
+
+    if (req.method === "GET" && p.startsWith("/api/v1/patients/") && p.endsWith("/export")) {
+      const pid = decodeURIComponent(p.replace("/api/v1/patients/", "").replace("/export", ""));
+      const target =
+        patientRecordsMap.get(pid) ||
+        Array.from(patientRecordsMap.values()).find((r) => r.mrn === pid);
+      if (!target) return sendJson(res, 404, { detail: `未找到患者病历档案：${pid}` });
+      const format = (url.searchParams.get("format") || "json").trim().toLowerCase();
+      if (format !== "json" && format !== "markdown") {
+        return sendJson(res, 400, { detail: "format 仅支持 json 或 markdown" });
+      }
+      const visits = Array.isArray(target.visits) ? target.visits : [];
+      const departments = Array.from(new Set(visits.map((v) => String(v.department || "").trim()).filter(Boolean)));
+      const allergies = Array.isArray(target.allergies) ? target.allergies : [];
+      const history = Array.isArray(target.medical_history) ? target.medical_history : [];
+      const relatedMdt = mdtInvitations.filter((x) => x.patient_id === target.patient_id);
+      const nowIso = new Date().toISOString();
+      const stamp = nowIso.replace(/[-:]/g, "").slice(0, 15).replace("T", "-");
+      const reportId = `EMR-${target.mrn}-${stamp.replace("-", "")}`;
+      const summary = {
+        total_visits: visits.length,
+        departments_visited: departments,
+        latest_visit_date: visits[0]?.visit_date || null,
+        has_allergies: allergies.length > 0,
+        allergy_alert: allergies.length ? allergies.join(" / ") : "无明确药物/食物过敏",
+        medical_history_count: history.length,
+        related_mdt_count: relatedMdt.length,
+      };
+      const mdLines = [
+        `# 患者电子病历与诊疗摘要报告（${target.mrn}）`,
+        "",
+        `- **报告编号**：${reportId}`,
+        `- **导出时间**：${nowIso}`,
+        `- **患者姓名**：${target.name}（${target.gender} · ${target.age} 岁）`,
+        `- **患者编号**：${target.patient_id} | **病历号**：${target.mrn}`,
+        "",
+        "## 一、既往病史与过敏史",
+        `- **既往病史**：${history.length ? history.join(" / ") : "暂无记录"}`,
+        `- **过敏史警示**：${summary.allergy_alert}`,
+      ];
+      if (target.notes) mdLines.push(`- **临床备注**：${target.notes}`);
+      mdLines.push("", `## 二、既往诊疗记录（共 ${visits.length} 条）`);
+      if (!visits.length) {
+        mdLines.push("- 暂无既往诊疗记录");
+      } else {
+        visits.forEach((v, idx) => {
+          mdLines.push(
+            `### ${idx + 1}. ${v.visit_date || ""} · ${v.department || ""}（接诊医师：${v.doctor_name || "接诊医师"}）`,
+            `- **主诉**：${v.chief_complaint || ""}`,
+            `- **临床诊断**：${v.diagnosis || ""}`,
+            `- **处置与用药建议**：${v.treatment_plan || "无"}`,
+            ""
+          );
+        });
+      }
+      mdLines.push(`## 三、院内多学科会诊（MDT）记录（共 ${relatedMdt.length} 条）`);
+      if (!relatedMdt.length) {
+        mdLines.push("- 暂未发起关联该患者的 MDT 多学科会诊");
+      } else {
+        relatedMdt.forEach((inv) => {
+          mdLines.push(
+            `### ${inv.invite_id} · ${inv.doctor_name}（${inv.department} · ${inv.status}）`,
+            `- **会诊事由**：${inv.reason}`,
+            `- **会诊纪要**：${inv.consultation_minutes || "尚待录入"}`,
+            ""
+          );
+        });
+      }
+      mdLines.push("---", "（本报告由医院 Agent 工作台生成，仅作院内辅助诊疗参考，不替代执业医师签名病历。）");
+      const markdownSummary = mdLines.join("\n");
+      const mrnSafe = String(target.mrn || target.patient_id).replace(/[^a-zA-Z0-9_-]/g, "");
+      if (format === "markdown") {
+        res.writeHead(200, {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Content-Disposition": `attachment; filename="patient-emr-${mrnSafe}-${stamp}.md"`,
+        });
+        return res.end(markdownSummary);
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="patient-emr-${mrnSafe}-${stamp}.json"`,
+      });
+      return res.end(
+        JSON.stringify({
+          report_id: reportId,
+          exported_at: nowIso,
+          version: "3.0.0",
+          patient: target,
+          summary,
+          mdt_consultations: relatedMdt,
+          markdown_summary: markdownSummary,
+        })
+      );
+    }
+
+    if (req.method === "GET" && p.startsWith("/api/v1/patients/")) {
+      const pid = decodeURIComponent(p.replace("/api/v1/patients/", ""));
+      const target =
+        patientRecordsMap.get(pid) ||
+        Array.from(patientRecordsMap.values()).find((r) => r.mrn === pid);
+      if (!target) return sendJson(res, 404, { detail: `未找到患者病历档案：${pid}` });
+      return sendJson(res, 200, target);
+    }
+
+    if (req.method === "PATCH" && p.startsWith("/api/v1/patients/")) {
+      const pid = decodeURIComponent(p.replace("/api/v1/patients/", ""));
+      const target =
+        patientRecordsMap.get(pid) ||
+        Array.from(patientRecordsMap.values()).find((r) => r.mrn === pid);
+      if (!target) return sendJson(res, 404, { detail: `未找到患者病历档案：${pid}` });
+      const body = await readJson(req);
+      if (body.name && String(body.name).trim()) target.name = String(body.name).trim().slice(0, 40);
+      if (["男", "女", "未知"].includes(body.gender)) target.gender = body.gender;
+      if (body.age !== undefined && Number.isFinite(Number(body.age))) {
+        target.age = Math.max(0, Math.min(130, Math.trunc(Number(body.age))));
+      }
+      if (Array.isArray(body.medical_history)) {
+        target.medical_history = cleanClinicalTags(body.medical_history);
+      }
+      if (Array.isArray(body.allergies)) {
+        target.allergies = cleanClinicalTags(body.allergies);
+      }
+      if (body.notes !== undefined) {
+        target.notes = String(body.notes || "").trim()
+          ? redactPii(String(body.notes)).redactedText.trim().slice(0, 500)
+          : null;
+      }
+      target.updated_at = new Date().toISOString();
+      return sendJson(res, 200, target);
+    }
+
+    if (req.method === "GET" && p === "/api/v1/mdt/invitations") {
+      const docFilter = (url.searchParams.get("doctor_id") || "").trim();
+      const statusFilter = (url.searchParams.get("status") || "").trim();
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || 50) || 50));
+      let items = [...mdtInvitations];
+      if (docFilter) items = items.filter((x) => x.doctor_id === docFilter);
+      if (statusFilter && statusFilter !== "all") items = items.filter((x) => x.status === statusFilter);
+      const sliced = items.slice(0, limit);
+      return sendJson(res, 200, { invitations: sliced, total: sliced.length });
+    }
+
+    if (req.method === "POST" && p.startsWith("/api/v1/doctors/") && p.endsWith("/mdt-invite")) {
+      const doctorId = decodeURIComponent(p.replace("/api/v1/doctors/", "").replace("/mdt-invite", ""));
+      const target = getDutyBoard().find((d) => d.doctor_id === doctorId);
+      if (!target) return sendJson(res, 404, { detail: `未找到医生排班信息：${doctorId}` });
+      if (!target.accepts_mdt) {
+        return sendJson(res, 400, { detail: `${target.name}（${target.department}）当前未开启 MDT 多学科会诊接收` });
+      }
+      const body = await readJson(req);
+      const principal = parseBearer(req);
+      const invitedBy =
+        principal && (principal.role === "doctor" || principal.role === "admin")
+          ? `医师 ${principal.sub}`
+          : "工作台分诊台";
+      const nowIso = new Date().toISOString();
+      const urgency = ["routine", "urgent", "emergency"].includes(body.urgency) ? body.urgency : "urgent";
+      const invite = {
+        invite_id: `MDT-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        doctor_id: target.doctor_id,
+        doctor_name: target.name,
+        doctor_title: target.title || "",
+        department: target.department,
+        consultation_room: target.consultation_room || "",
+        patient_id: String(body.patient_id || "").trim() || null,
+        patient_summary:
+          redactPii(String(body.patient_summary || "疑难多学科联动评估")).redactedText.trim().slice(0, 400) ||
+          "疑难多学科联动评估",
+        reason:
+          redactPii(String(body.reason || "请协助多学科联合会诊并评估协同诊疗方案")).redactedText.trim().slice(0, 500) ||
+          "请协助多学科联合会诊并评估协同诊疗方案",
+        urgency,
+        status: "pending",
+        invited_by: invitedBy,
+        responded_at: null,
+        completed_at: null,
+        response_seconds: null,
+        consultation_minutes: "",
+        minutes_author: null,
+        minutes_updated_at: null,
+        timeline: [
+          {
+            event_id: `EVT-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+            event_type: "dispatched",
+            status: "pending",
+            actor: invitedBy,
+            note: `发起会诊邀请至 ${target.name}（${target.department}）`,
+            timestamp: nowIso,
+          },
+        ],
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      mdtInvitations.unshift(invite);
+      if (mdtInvitations.length > 200) mdtInvitations.length = 200;
+      return sendJson(res, 200, invite);
+    }
+
+    if (req.method === "POST" && p.startsWith("/api/v1/mdt/invitations/") && p.endsWith("/minutes")) {
+      const doctor = requireDoctor(req, res);
+      if (!doctor) return;
+      const inviteId = decodeURIComponent(p.replace("/api/v1/mdt/invitations/", "").replace("/minutes", ""));
+      const target = mdtInvitations.find((x) => x.invite_id === inviteId);
+      if (!target) return sendJson(res, 404, { detail: `未找到 MDT 会诊邀请：${inviteId}` });
+      const body = await readJson(req);
+      const rawMinutes = String(body.consultation_minutes || "").trim();
+      if (!rawMinutes) return sendJson(res, 400, { detail: "会诊纪要内容不能为空" });
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const safeMinutes = redactPii(rawMinutes).redactedText.trim().slice(0, 3000);
+      const actor = `医师 ${doctor.sub}`;
+      const markCompleted = Boolean(body.mark_completed);
+
+      target.consultation_minutes = safeMinutes;
+      target.minutes_author = actor;
+      target.minutes_updated_at = nowIso;
+      target.updated_at = nowIso;
+
+      if (markCompleted) {
+        target.status = "completed";
+        if (!target.responded_at) {
+          target.responded_at = nowIso;
+          const startMs = Date.parse(target.created_at || "");
+          target.response_seconds = Number.isFinite(startMs) ? Math.max(0, Math.round((nowMs - startMs) / 1000)) : 0;
+        }
+        target.completed_at = nowIso;
+      } else if (target.status === "pending") {
+        target.status = "accepted";
+        if (!target.responded_at) {
+          target.responded_at = nowIso;
+          const startMs = Date.parse(target.created_at || "");
+          target.response_seconds = Number.isFinite(startMs) ? Math.max(0, Math.round((nowMs - startMs) / 1000)) : 0;
+        }
+      }
+
+      const preview = safeMinutes.length > 64 ? `${safeMinutes.slice(0, 64)}…` : safeMinutes;
+      target.timeline = Array.isArray(target.timeline) ? target.timeline : [];
+      target.timeline.push({
+        event_id: `EVT-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        event_type: "minutes_saved",
+        status: target.status,
+        actor,
+        note: `${markCompleted ? "保存会诊纪要并标记完成" : "录入/更新会诊纪要"}：${preview}`,
+        timestamp: nowIso,
+      });
+      return sendJson(res, 200, target);
+    }
+
+    if (req.method === "PATCH" && p.startsWith("/api/v1/mdt/invitations/")) {
+      const doctor = requireDoctor(req, res);
+      if (!doctor) return;
+      const inviteId = decodeURIComponent(p.replace("/api/v1/mdt/invitations/", ""));
+      const target = mdtInvitations.find((x) => x.invite_id === inviteId);
+      if (!target) return sendJson(res, 404, { detail: `未找到 MDT 会诊邀请：${inviteId}` });
+      const body = await readJson(req);
+      if (!["pending", "accepted", "completed", "declined"].includes(body.status)) {
+        return sendJson(res, 400, { detail: "无效的 MDT 会诊状态" });
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      target.status = body.status;
+      target.updated_at = nowIso;
+      if (["accepted", "declined", "completed"].includes(body.status) && !target.responded_at) {
+        target.responded_at = nowIso;
+        const startMs = Date.parse(target.created_at || "");
+        target.response_seconds = Number.isFinite(startMs) ? Math.max(0, Math.round((nowMs - startMs) / 1000)) : 0;
+      }
+      if (body.status === "completed") {
+        target.completed_at = nowIso;
+      }
+      const safeNote = String(body.note || "").trim() ? redactPii(String(body.note)).redactedText.trim().slice(0, 400) : "";
+      const statusText = {
+        pending: "重置为待响应",
+        accepted: "已接收并确认参与会诊",
+        completed: "已标记会诊完成",
+        declined: "已婉拒本次会诊",
+      }[body.status] || body.status;
+      target.timeline = Array.isArray(target.timeline) ? target.timeline : [];
+      target.timeline.push({
+        event_id: `EVT-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        event_type: "status_changed",
+        status: body.status,
+        actor: `医师 ${doctor.sub}`,
+        note: `${statusText}${safeNote ? ` · ${safeNote}` : ""}`,
+        timestamp: nowIso,
+      });
+      return sendJson(res, 200, target);
     }
 
     sendJson(res, 404, { detail: "Not found" });

@@ -7,9 +7,9 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from app import hitl_store
+from app import hitl_store, mdt_store, patient_store
 from app.agents.checkpointer import get_checkpointer_backend
 from app.agents.eval import run_eval_suite
 from app.agents.his_client import get_his_client
@@ -30,6 +30,7 @@ from app.auth import (
     create_access_token,
     get_auth_status,
     get_current_principal,
+    get_optional_principal,
     require_doctor_role,
 )
 from app.config import get_settings
@@ -50,8 +51,19 @@ from app.models.schemas import (
     HealthResponse,
     HITLDecision,
     HITLResponse,
+    MdtInvitationRecord,
+    MdtInvitationsResponse,
+    MdtInviteRequest,
+    MdtInviteStatusUpdate,
+    MdtMinutesUpdate,
     MetricsResponse,
+    PatientRecord,
+    PatientRecordCreate,
+    PatientRecordsResponse,
+    PatientRecordUpdate,
+    PatientReportExport,
     PatientSessionRequest,
+    PatientVisitCreate,
     RiskLevel,
     SessionHistory,
     TokenResponse,
@@ -85,7 +97,7 @@ def _persist_chat_outcome(
     upsert_chat_session(
         session_id=session_id,
         title=safe_message[:22],
-        patient_id=None,
+        patient_id=req.patient_id,
         last_risk=str(result.get("risk_level", "low")),
     )
 
@@ -582,4 +594,162 @@ async def update_doctor_duty_status(
     if not updated:
         raise HTTPException(status_code=404, detail=f"未找到医生排班记录：{doctor_id}")
     return DoctorDutyRecord(**updated)
+
+
+# ---------------------------------------------------------------------------
+# Patient Electronic Medical Records (病历档案管理)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/patients", response_model=PatientRecordsResponse)
+async def list_patients_endpoint(
+    q: str | None = Query(default=None, max_length=120),
+    limit: int = Query(default=100, ge=1, le=200),
+):
+    items = patient_store.list_patients(query=q, limit=limit)
+    return PatientRecordsResponse(
+        patients=[PatientRecord(**item) for item in items],
+        total=len(items),
+    )
+
+
+@router.get("/patients/{patient_id}", response_model=PatientRecord)
+async def get_patient_endpoint(patient_id: str):
+    record = patient_store.get_patient(patient_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
+    return PatientRecord(**record)
+
+
+@router.post("/patients", response_model=PatientRecord)
+async def create_patient_endpoint(body: PatientRecordCreate):
+    try:
+        record = patient_store.create_patient(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return PatientRecord(**record)
+
+
+@router.patch("/patients/{patient_id}", response_model=PatientRecord)
+async def update_patient_endpoint(patient_id: str, body: PatientRecordUpdate):
+    updated = patient_store.update_patient(patient_id, body)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
+    return PatientRecord(**updated)
+
+
+@router.post("/patients/{patient_id}/visits", response_model=PatientRecord)
+async def add_patient_visit_endpoint(patient_id: str, body: PatientVisitCreate):
+    updated = patient_store.add_patient_visit(patient_id, body)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
+    return PatientRecord(**updated)
+
+
+@router.get("/patients/{patient_id}/export", response_model=PatientReportExport)
+async def export_patient_report_endpoint(
+    patient_id: str,
+    format: str = Query(default="json", pattern="^(json|markdown)$"),
+):
+    record = patient_store.get_patient(patient_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
+    related_mdt = mdt_store.list_invitations(patient_id=record["patient_id"], limit=50)
+    report = patient_store.build_patient_export_report(record["patient_id"], related_mdt)
+    if not report:
+        raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    mrn_safe = "".join(c for c in str(record["mrn"]) if c.isalnum() or c in ("-", "_")) or record["patient_id"]
+    if format == "markdown":
+        filename = f"patient-emr-{mrn_safe}-{stamp}.md"
+        return Response(
+            content=report["markdown_summary"],
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    filename = f"patient-emr-{mrn_safe}-{stamp}.json"
+    validated = PatientReportExport(**report)
+    return JSONResponse(
+        content=validated.model_dump(mode="json"),
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hospital MDT (Multi-Disciplinary Team) Consultation Invitations
+# ---------------------------------------------------------------------------
+
+
+@router.get("/mdt/invitations", response_model=MdtInvitationsResponse)
+async def list_mdt_invitations_endpoint(
+    doctor_id: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, max_length=32),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    items = mdt_store.list_invitations(doctor_id=doctor_id, status=status, limit=limit)
+    return MdtInvitationsResponse(
+        invitations=[MdtInvitationRecord(**item) for item in items],
+        total=len(items),
+    )
+
+
+@router.post("/doctors/{doctor_id}/mdt-invite", response_model=MdtInvitationRecord)
+async def send_mdt_invite_endpoint(
+    doctor_id: str,
+    body: MdtInviteRequest,
+    principal: AuthPrincipal | None = Depends(get_optional_principal),
+):
+    inviter = (
+        f"医师 {principal.sub}"
+        if principal and principal.role in ("doctor", "admin")
+        else "工作台分诊台"
+    )
+    try:
+        created = mdt_store.send_mdt_invitation(
+            doctor_id,
+            body,
+            invited_by=inviter,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return MdtInvitationRecord(**created)
+
+
+@router.patch("/mdt/invitations/{invite_id}", response_model=MdtInvitationRecord)
+async def update_mdt_invite_status_endpoint(
+    invite_id: str,
+    body: MdtInviteStatusUpdate,
+    doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    updated = mdt_store.update_invitation_status(
+        invite_id,
+        body.status,
+        actor=f"医师 {doctor.sub}",
+        note=body.note,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"未找到 MDT 会诊邀请：{invite_id}")
+    return MdtInvitationRecord(**updated)
+
+
+@router.post("/mdt/invitations/{invite_id}/minutes", response_model=MdtInvitationRecord)
+async def save_mdt_minutes_endpoint(
+    invite_id: str,
+    body: MdtMinutesUpdate,
+    doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    updated = mdt_store.save_consultation_minutes(
+        invite_id,
+        body.consultation_minutes,
+        actor=f"医师 {doctor.sub}",
+        mark_completed=body.mark_completed,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"未找到 MDT 会诊邀请：{invite_id}")
+    return MdtInvitationRecord(**updated)
+
 

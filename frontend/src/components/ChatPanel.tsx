@@ -1,9 +1,14 @@
 "use client";
 
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { Loader2, Send } from "lucide-react";
+import { ClipboardList, Loader2, Send, X } from "lucide-react";
 import { postChatStream } from "@/lib/api";
-import type { AgentType, ChatMessage, SessionSummary } from "@/lib/types";
+import type {
+  AgentType,
+  ChatMessage,
+  PatientRecord,
+  SessionSummary,
+} from "@/lib/types";
 import { uid } from "@/lib/utils";
 import { MessageBubble } from "./MessageBubble";
 
@@ -29,6 +34,8 @@ export function ChatPanel({
   onSessionMeta,
   externalDraft,
   onConsumeExternalDraft,
+  activePatient,
+  onClearActivePatient,
 }: {
   sessionId: string | null;
   messages: ChatMessage[];
@@ -36,9 +43,12 @@ export function ChatPanel({
   onSessionMeta: (meta: SessionSummary) => void;
   externalDraft?: { id: string; text: string; autoSend?: boolean } | null;
   onConsumeExternalDraft?: () => void;
+  activePatient?: PatientRecord | null;
+  onClearActivePatient?: () => void;
 }) {
   const [input, setInput] = useState("");
   const [forceAgent, setForceAgent] = useState<"" | AgentType>("");
+  const [attachRecordContext, setAttachRecordContext] = useState(true);
   const [loading, setLoading] = useState(false);
   const [stageLabel, setStageLabel] = useState("护栏校验…");
   const [error, setError] = useState<string | null>(null);
@@ -82,11 +92,20 @@ export function ChatPanel({
     onMessagesChange(localSession, optimistic);
     setInput("");
 
+    const clinicalPrefix =
+      activePatient && attachRecordContext
+        ? `【患者病历参考 ${activePatient.mrn}｜既往史：${
+            activePatient.medical_history.join("、") || "无"
+          }｜过敏史：${activePatient.allergies.join("、") || "无"}】\n`
+        : "";
+    const outboundMessage = `${clinicalPrefix}${content}`;
+
     try {
       const res = await postChatStream(
         {
-          message: content,
+          message: outboundMessage,
           session_id: sessionId,
+          patient_id: activePatient?.patient_id || null,
           force_agent: forceAgent || null,
         },
         (ev) => {
@@ -208,6 +227,46 @@ export function ChatPanel({
         onSubmit={onSubmit}
         className="border-t border-slate-200 bg-white px-4 py-3 sm:px-6"
       >
+        {activePatient && (
+          <div className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-lg border border-hospital-200 bg-hospital-50/70 px-3 py-1.5 text-[11px] text-hospital-900">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <ClipboardList className="h-3.5 w-3.5 shrink-0 text-hospital-600" />
+              <span className="truncate tabular-nums">
+                <span className="font-semibold">{activePatient.name}</span> ·{" "}
+                <span className="font-mono">{activePatient.mrn}</span> · 病史：
+                {activePatient.medical_history.slice(0, 2).join("、") || "无"}
+                {activePatient.allergies.length > 0 && (
+                  <span className="font-medium text-rose-700">
+                    {" "}
+                    · 过敏：{activePatient.allergies.join("、")}
+                  </span>
+                )}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-3">
+              <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={attachRecordContext}
+                  onChange={(e) => setAttachRecordContext(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-hospital-600"
+                />
+                携带病史/过敏史问诊
+              </label>
+              {onClearActivePatient && (
+                <button
+                  type="button"
+                  onClick={onClearActivePatient}
+                  aria-label="解除病历关联"
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="mx-auto mb-2 flex max-w-3xl items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs text-slate-500">
             <span>路由模式：</span>

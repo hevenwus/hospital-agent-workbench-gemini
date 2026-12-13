@@ -112,6 +112,58 @@ ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS guard_llm_checked BOOLEAN NOT NU
 CREATE INDEX IF NOT EXISTS idx_audit_logs_session ON audit_logs (session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_risk ON audit_logs (risk_level);
+
+CREATE TABLE IF NOT EXISTS patient_records (
+    patient_id       TEXT PRIMARY KEY,
+    mrn              TEXT NOT NULL UNIQUE,
+    name             TEXT NOT NULL,
+    gender           TEXT NOT NULL DEFAULT '未知',
+    age              INTEGER NOT NULL DEFAULT 0,
+    medical_history  TEXT[] NOT NULL DEFAULT '{}',
+    allergies        TEXT[] NOT NULL DEFAULT '{}',
+    visits           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    notes            TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_patient_records_mrn ON patient_records (mrn);
+CREATE INDEX IF NOT EXISTS idx_patient_records_updated ON patient_records (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS mdt_invitations (
+    invite_id            TEXT PRIMARY KEY,
+    doctor_id            TEXT NOT NULL,
+    doctor_name          TEXT NOT NULL,
+    doctor_title         TEXT NOT NULL DEFAULT '',
+    department           TEXT NOT NULL,
+    consultation_room    TEXT NOT NULL DEFAULT '',
+    patient_id           TEXT,
+    patient_summary      TEXT NOT NULL,
+    reason               TEXT NOT NULL,
+    urgency              TEXT NOT NULL DEFAULT 'urgent' CHECK (urgency IN ('routine', 'urgent', 'emergency')),
+    status               TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'completed', 'declined')),
+    invited_by           TEXT NOT NULL DEFAULT '工作台分诊台',
+    responded_at         TIMESTAMPTZ,
+    completed_at         TIMESTAMPTZ,
+    response_seconds     INTEGER,
+    consultation_minutes TEXT NOT NULL DEFAULT '',
+    minutes_author       TEXT,
+    minutes_updated_at   TIMESTAMPTZ,
+    timeline             JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS response_seconds INTEGER;
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS consultation_minutes TEXT NOT NULL DEFAULT '';
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS minutes_author TEXT;
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS minutes_updated_at TIMESTAMPTZ;
+ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS timeline JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE INDEX IF NOT EXISTS idx_mdt_invitations_created ON mdt_invitations (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mdt_invitations_doctor ON mdt_invitations (doctor_id, created_at DESC);
 """
 
 
@@ -303,6 +355,7 @@ def init_schema() -> bool:
     sql_text = _load_sql_file("001_init_schema.sql") or SCHEMA_SQL
     phase2_sql = _load_sql_file("003_phase2_auth_his.sql")
     phase3_sql = _load_sql_file("004_phase3_compliance.sql")
+    phase4_sql = _load_sql_file("005_patient_records_mdt.sql")
     try:
         with pool.connection() as conn:
             ok = _run_sql_script(conn, sql_text, "init_schema(sql/001_init_schema.sql)")
@@ -310,12 +363,14 @@ def init_schema() -> bool:
                 ok = _run_sql_script(conn, phase2_sql, "init_schema(sql/003_phase2_auth_his.sql)")
             if ok and phase3_sql:
                 ok = _run_sql_script(conn, phase3_sql, "init_schema(sql/004_phase3_compliance.sql)")
+            if ok and phase4_sql:
+                ok = _run_sql_script(conn, phase4_sql, "init_schema(sql/005_patient_records_mdt.sql)")
     except Exception as e:
         logger.exception("init_schema failed: %s", e)
         return False
     if ok:
         logger.info(
-            "Schema ready (hitl_pending, staff_credentials, medical_docs, chat_sessions, audit_logs)"
+            "Schema ready (hitl_pending, staff_credentials, medical_docs, chat_sessions, audit_logs, patient_records, mdt_invitations)"
         )
     return ok
 
@@ -556,3 +611,209 @@ def ping() -> dict[str, Any]:
     except Exception as e:
         info["error"] = str(e)
     return info
+
+
+def list_patient_records_db(limit: int = 100) -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT patient_id, mrn, name, gender, age, medical_history,
+                       allergies, visits, notes, created_at, updated_at
+                FROM patient_records
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows or []:
+            results.append(
+                {
+                    "patient_id": r["patient_id"],
+                    "mrn": r["mrn"],
+                    "name": r["name"],
+                    "gender": r.get("gender") or "未知",
+                    "age": int(r.get("age") or 0),
+                    "medical_history": list(r.get("medical_history") or []),
+                    "allergies": list(r.get("allergies") or []),
+                    "visits": list(r.get("visits") or []),
+                    "notes": r.get("notes"),
+                    "created_at": (
+                        r["created_at"].isoformat()
+                        if hasattr(r.get("created_at"), "isoformat")
+                        else str(r.get("created_at") or "")
+                    ),
+                    "updated_at": (
+                        r["updated_at"].isoformat()
+                        if hasattr(r.get("updated_at"), "isoformat")
+                        else str(r.get("updated_at") or "")
+                    ),
+                }
+            )
+        return results
+    except Exception as e:
+        logger.warning("list_patient_records_db failed: %s", e)
+        return []
+
+
+def upsert_patient_record_db(record: dict[str, Any]) -> bool:
+    pool = get_pool()
+    if pool is None:
+        return False
+    try:
+        with pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO patient_records (
+                    patient_id, mrn, name, gender, age,
+                    medical_history, allergies, visits, notes
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (patient_id) DO UPDATE SET
+                    mrn = EXCLUDED.mrn,
+                    name = EXCLUDED.name,
+                    gender = EXCLUDED.gender,
+                    age = EXCLUDED.age,
+                    medical_history = EXCLUDED.medical_history,
+                    allergies = EXCLUDED.allergies,
+                    visits = EXCLUDED.visits,
+                    notes = EXCLUDED.notes,
+                    updated_at = NOW()
+                """,
+                (
+                    record["patient_id"],
+                    record["mrn"],
+                    record["name"],
+                    record.get("gender") or "未知",
+                    int(record.get("age") or 0),
+                    list(record.get("medical_history") or []),
+                    list(record.get("allergies") or []),
+                    json.dumps(record.get("visits") or [], ensure_ascii=False),
+                    record.get("notes"),
+                ),
+            )
+        return True
+    except Exception as e:
+        logger.warning("upsert_patient_record_db failed: %s", e)
+        return False
+
+
+def _iso_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+
+def list_mdt_invitations_db(limit: int = 50) -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT invite_id, doctor_id, doctor_name, doctor_title, department,
+                       consultation_room, patient_id, patient_summary, reason,
+                       urgency, status, invited_by, responded_at, completed_at,
+                       response_seconds, consultation_minutes, minutes_author,
+                       minutes_updated_at, timeline, created_at, updated_at
+                FROM mdt_invitations
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows or []:
+            results.append(
+                {
+                    "invite_id": r["invite_id"],
+                    "doctor_id": r["doctor_id"],
+                    "doctor_name": r["doctor_name"],
+                    "doctor_title": r.get("doctor_title") or "",
+                    "department": r["department"],
+                    "consultation_room": r.get("consultation_room") or "",
+                    "patient_id": r.get("patient_id"),
+                    "patient_summary": r["patient_summary"],
+                    "reason": r["reason"],
+                    "urgency": r.get("urgency") or "urgent",
+                    "status": r.get("status") or "pending",
+                    "invited_by": r.get("invited_by") or "工作台分诊台",
+                    "responded_at": _iso_str(r.get("responded_at")),
+                    "completed_at": _iso_str(r.get("completed_at")),
+                    "response_seconds": r.get("response_seconds"),
+                    "consultation_minutes": r.get("consultation_minutes") or "",
+                    "minutes_author": r.get("minutes_author"),
+                    "minutes_updated_at": _iso_str(r.get("minutes_updated_at")),
+                    "timeline": list(r.get("timeline") or []),
+                    "created_at": _iso_str(r.get("created_at")) or "",
+                    "updated_at": _iso_str(r.get("updated_at")) or "",
+                }
+            )
+        return results
+    except Exception as e:
+        logger.warning("list_mdt_invitations_db failed: %s", e)
+        return []
+
+
+def upsert_mdt_invitation_db(record: dict[str, Any]) -> bool:
+    pool = get_pool()
+    if pool is None:
+        return False
+    try:
+        with pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO mdt_invitations (
+                    invite_id, doctor_id, doctor_name, doctor_title, department,
+                    consultation_room, patient_id, patient_summary, reason,
+                    urgency, status, invited_by, responded_at, completed_at,
+                    response_seconds, consultation_minutes, minutes_author,
+                    minutes_updated_at, timeline
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s::timestamptz, %s::timestamptz, %s, %s, %s, %s::timestamptz, %s::jsonb
+                )
+                ON CONFLICT (invite_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    responded_at = EXCLUDED.responded_at,
+                    completed_at = EXCLUDED.completed_at,
+                    response_seconds = EXCLUDED.response_seconds,
+                    consultation_minutes = EXCLUDED.consultation_minutes,
+                    minutes_author = EXCLUDED.minutes_author,
+                    minutes_updated_at = EXCLUDED.minutes_updated_at,
+                    timeline = EXCLUDED.timeline,
+                    updated_at = NOW()
+                """,
+                (
+                    record["invite_id"],
+                    record["doctor_id"],
+                    record["doctor_name"],
+                    record.get("doctor_title") or "",
+                    record["department"],
+                    record.get("consultation_room") or "",
+                    record.get("patient_id"),
+                    record["patient_summary"],
+                    record["reason"],
+                    record.get("urgency") or "urgent",
+                    record.get("status") or "pending",
+                    record.get("invited_by") or "工作台分诊台",
+                    record.get("responded_at"),
+                    record.get("completed_at"),
+                    record.get("response_seconds"),
+                    record.get("consultation_minutes") or "",
+                    record.get("minutes_author"),
+                    record.get("minutes_updated_at"),
+                    json.dumps(record.get("timeline") or [], ensure_ascii=False),
+                ),
+            )
+        return True
+    except Exception as e:
+        logger.warning("upsert_mdt_invitation_db failed: %s", e)
+        return False
+
