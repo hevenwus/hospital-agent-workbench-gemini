@@ -146,12 +146,11 @@ def filter_tools_by_permission(
 def _guard_llm_review(reply: str) -> tuple[bool, bool, str | None]:
     """Optional Layer 3 independent low-temperature safety model audit."""
     try:
-        from app.agents.llm import get_guard_llm, has_llm_key
+        from app.agents.llm import has_llm_key, invoke_with_fallback
 
         if not has_llm_key():
             return False, True, None
-        guard = get_guard_llm()
-        resp = guard.invoke(
+        resp = invoke_with_fallback(
             [
                 SystemMessage(
                     content=(
@@ -163,7 +162,8 @@ def _guard_llm_review(reply: str) -> tuple[bool, bool, str | None]:
                     )
                 ),
                 HumanMessage(content=reply[:2000]),
-            ]
+            ],
+            temperature=0.0,
         )
         verdict = (str(resp.content) or "").strip()
         if verdict.upper().startswith("UNSAFE"):

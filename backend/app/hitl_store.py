@@ -53,15 +53,19 @@ def save_pending(
     risk_level: str = "high",
     tool_calls: list[Any] | None = None,
 ) -> None:
+    from app.agents.pii import redact_pii, redact_value
+
     sla_minutes = max(1, int(get_settings().hitl_sla_minutes or 15))
     now = datetime.now(timezone.utc)
     sla_dt = now + timedelta(minutes=sla_minutes)
-    serialized_tools = _serialize_tools(tool_calls)
+    safe_message = redact_pii(message).redacted_text
+    safe_draft = redact_pii(draft_reply).redacted_text
+    serialized_tools = redact_value(_serialize_tools(tool_calls))
 
     payload = {
         "session_id": session_id,
-        "message": message,
-        "draft_reply": draft_reply,
+        "message": safe_message,
+        "draft_reply": safe_draft,
         "agent_path": agent_path or [],
         "risk_level": risk_level,
         "tool_calls": serialized_tools,
@@ -97,8 +101,8 @@ def save_pending(
                 (
                     token,
                     session_id,
-                    message,
-                    draft_reply,
+                    safe_message,
+                    safe_draft,
                     agent_path or [],
                     risk_level,
                     json.dumps(serialized_tools, ensure_ascii=False),

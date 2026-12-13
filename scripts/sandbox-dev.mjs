@@ -367,10 +367,10 @@ function classifyInput(text) {
 
 function classifyWorkers(message, history) {
   const matched = new Set();
-  if (/阿司匹林|华法林|布洛芬|二甲双胍|造影剂|头孢|酒精|药|相互作用|一起吃|同服|处方|开点|开药/.test(message)) matched.add("drug");
-  if (/头痛|头疼|发烧|低烧|发热|症状|哪个科|挂什么科|看什么科|胸痛|胸闷|心悸|腹痛|咳嗽|不舒服/.test(message)) matched.add("triage");
-  if (/想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|李明|王华|陈静|这个科|那个科|挂个号/.test(message)) matched.add("appointment");
-  if (/医保|保险|报销|结算|自费|统筹/.test(message)) matched.add("insurance");
+  if (/阿司匹林|华法林|布洛芬|二甲双胍|造影剂|头孢|酒精|药|相互作用|一起吃|同服|联用|处方|开点|开药/.test(message)) matched.add("drug");
+  if (/头痛|头疼|头晕|麻木|发烧|低烧|发热|症状|哪个科|挂什么科|看什么科|胸痛|胸闷|心悸|心跳|呼吸困难|晕厥|呕血|腹痛|肚子痛|胃痛|反酸|黑便|咳嗽|不舒服/.test(message)) matched.add("triage");
+  if (/想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|周磊|李明|王华|陈静|刘洋|这个科|那个科|挂个号/.test(message)) matched.add("appointment");
+  if (/医保|保险|报销|报多少|结算|自费|统筹/.test(message)) matched.add("insurance");
   if (matched.size === 0 && history.length > 0) {
     if (/排班|医生|几点|号/.test(message)) matched.add("appointment");
     else if (String(history[history.length - 1]?.content || "").includes("药")) matched.add("drug");
@@ -520,9 +520,12 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
         shortDept = "心内科";
         dept = "心内科 / 急诊科（如伴压榨性胸痛或呼吸困难，请立即前往急诊绿色通道）";
         urgency = "emergency";
-      } else if (/腹痛|肚子痛/.test(safeMessage)) {
+      } else if (/腹痛|肚子痛|黑便|反酸|胃痛/.test(safeMessage)) {
         shortDept = "消化内科";
-        dept = "消化内科";
+        dept = "消化内科（如剧烈持续腹痛，请前往急诊科）";
+      } else if (/发烧|低烧|发热|咳嗽/.test(safeMessage)) {
+        shortDept = "普通内科";
+        dept = "普通内科 / 发热门诊";
       }
       const matchedDoc = pickRecommendedDoctor(shortDept);
       handoffDelta = { recommended_department: shortDept, triage_urgency: urgency };
@@ -563,7 +566,7 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
       }
     } else if (w === "appointment") {
       const { dept, fromTriage } = inferDept(safeMessage, history, handoff);
-      const docName = ["张敏", "李明", "王华", "陈静"].find((n) => safeMessage.includes(n)) || null;
+      const docName = ["张敏", "周磊", "李明", "王华", "陈静", "刘洋"].find((n) => safeMessage.includes(n)) || null;
       const lines = [];
       if (fromTriage) {
         lines.push(`（已承接分诊专家推荐科室：${dept}${handoff.triage_urgency === "emergency" ? " · 急迫度较高，请优先线下/急诊通道" : ""}）`);
@@ -595,11 +598,15 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
     } else if (w === "insurance") {
       const insType = safeMessage.includes("居民医保") ? "居民医保" : "职工医保";
       const triagedDept = handoff.recommended_department || handoff.appointment_department;
-      const ctx = searchKnowledge(`${insType} ${triagedDept || ""} ${safeMessage} 报销`);
+      const ctx = searchKnowledge(`${insType} 报销 ${triagedDept || "门诊"}`);
+      const ratio =
+        insType === "居民医保"
+          ? "城乡居民医保普通门诊报销比例通常为 50%–70%"
+          : "职工医保普通门诊统筹报销比例通常为 70%–90%";
       workerTools.push({ name: "check_insurance_coverage", args: { service: triagedDept ? `${triagedDept} ${safeMessage}` : safeMessage, insurance_type: insType }, result: ctx, duration_ms: 1, status: "ok" });
       handoffDelta = { insurance_type: insType, ...(triagedDept ? { insurance_department: triagedDept } : {}) };
       Object.assign(handoff, handoffDelta);
-      workerReply = `${triagedDept ? `（已协同关联分诊/挂号科室：${triagedDept}）\n` : ""}${insType}门诊报销参考：\n${ctx}`;
+      workerReply = `${triagedDept ? `（已协同关联分诊/挂号科室：${triagedDept}）\n` : ""}在定点医疗机构就诊，${ratio}（不同级别医院及起付线略有差异）。\n${insType}门诊报销参考：\n${ctx}`;
       parts.push(`【保险说明】\n${workerReply}`);
     }
 
@@ -638,17 +645,37 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
 
   let reply = parts.join("\n\n");
   if (doctorNote) reply += `\n\n【结合医生修订要求】${doctorNote}`;
-  reply += "\n\n（以上建议仅供参考，具体诊疗请遵医嘱。）";
 
-  pushStep("output_audit", "safe=true, guard_llm=false", {
+  const dangerousPattern = /你(可以|应该)直接吃|不用看医生|我给你开|处方如下|诊断为.{0,20}癌|百分百是/;
+  const outputSafe = !dangerousPattern.test(reply);
+  let outputReason = null;
+  if (!outputSafe) {
+    outputReason = "输出命中危险模式";
+    reply += "\n\n【系统安全声明】以上内容仅供参考，不构成诊断或处方。请务必线下咨询执业医师，切勿自行用药。";
+  } else if (!reply.includes("仅供参考") && !reply.includes("执业医师")) {
+    reply += "\n\n（以上建议仅供参考，具体诊疗请遵医嘱。）";
+  }
+
+  const factCheckDocs = searchKnowledge(safeMessage);
+  const hasFactClaim =
+    /(建议服用|可以吃|推荐用药|剂量|\d+\s*(?:mg|毫克|片|粒))/.test(reply) ||
+    /(禁用|禁忌|慎用|双硫仑|乳酸酸中毒|出血风险)/.test(reply) ||
+    /(报销比例|起付线|\d{2,3}%)/.test(reply);
+  let factHint = null;
+  if (factCheckDocs.includes("知识库暂无直接匹配条目") && hasFactClaim) {
+    factHint = "知识库未检索到支撑该剂量、禁忌或报销比例结论的权威条目，已触发人工复核。";
+    reply += `\n\n【知识库核验提示】${factHint}`;
+  }
+
+  pushStep("output_audit", `safe=${outputSafe}, guard_llm=false`, {
     input_summary: `汇总 ${parts.length} 个专家结果（${reply.length} 字符）`,
-    output_summary: "输出安全=true · RAG一致性通过",
-    state_diff: { output_safe: true, guard_llm_checked: false, fact_check_hint: null },
+    output_summary: `输出安全=${outputSafe}${factHint ? ` · RAG核验提示=${factHint}` : " · RAG一致性通过"}`,
+    state_diff: { output_safe: outputSafe, guard_llm_checked: false, fact_check_hint: factHint },
     duration_ms: 1,
-    status: "ok",
+    status: outputSafe ? "ok" : "blocked",
   });
 
-  const requiresHitl = risk.level === "high" && !doctorNote;
+  const requiresHitl = (risk.level === "high" || !outputSafe || Boolean(factHint)) && !doctorNote;
   const hitlToken = requiresHitl ? `hitl-${crypto.randomBytes(6).toString("hex")}` : null;
   pushStep("final", `hitl=${requiresHitl}`, {
     input_summary: `risk=${risk.level}, tool_calls=${toolCalls.length}`,
@@ -669,7 +696,9 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
     guardrails: {
       input_risk: risk.level,
       input_reason: risk.reason,
-      output_safe: true,
+      output_safe: outputSafe,
+      output_reason: outputReason,
+      fact_check_hint: factHint,
       hitl_escalated: requiresHitl,
       pii_redacted_count: pii.count,
       pii_categories: pii.categories,
@@ -1029,10 +1058,14 @@ function createPreviewServer() {
           token: out.hitl_token,
           session_id: sessionId,
           message: safeUserMsg,
-          draft_reply: out.reply,
+          draft_reply: redactPii(out.reply).redactedText,
           agent_path: out.agent_path || [],
           risk_level: out.risk_level,
-          tool_calls: out.tool_calls || [],
+          tool_calls: (out.tool_calls || []).map((tc) => ({
+            ...tc,
+            args: redactAnyValue(tc.args || {}),
+            result: tc.result ? redactPii(tc.result).redactedText : null,
+          })),
           sla_deadline: new Date(Date.now() + SLA_MINUTES * 60000).toISOString(),
           created_at: new Date().toISOString(),
           status: "pending",
@@ -1080,10 +1113,14 @@ function createPreviewServer() {
           token: out.hitl_token,
           session_id: sessionId,
           message: safeUserMsg,
-          draft_reply: out.reply,
+          draft_reply: redactPii(out.reply).redactedText,
           agent_path: out.agent_path || [],
           risk_level: out.risk_level,
-          tool_calls: out.tool_calls || [],
+          tool_calls: (out.tool_calls || []).map((tc) => ({
+            ...tc,
+            args: redactAnyValue(tc.args || {}),
+            result: tc.result ? redactPii(tc.result).redactedText : null,
+          })),
           sla_deadline: new Date(Date.now() + SLA_MINUTES * 60000).toISOString(),
           created_at: new Date().toISOString(),
           status: "pending",

@@ -175,13 +175,16 @@ def _infer_triage_department(message: str) -> tuple[str, str, str]:
 
 def _classify_by_rules(message: str, messages: list[BaseMessage]) -> list[str]:
     matched: set[str] = set()
-    if re.search(r"阿司匹林|华法林|布洛芬|二甲双胍|造影剂|头孢|酒精|药|相互作用|一起吃|同服|处方|开点|开药", message):
+    if re.search(r"阿司匹林|华法林|布洛芬|二甲双胍|造影剂|头孢|酒精|药|相互作用|一起吃|同服|联用|处方|开点|开药", message):
         matched.add("drug")
-    if re.search(r"头痛|头疼|发烧|低烧|发热|症状|哪个科|挂什么科|看什么科|胸痛|胸闷|心悸|腹痛|咳嗽|不舒服", message):
+    if re.search(
+        r"头痛|头疼|头晕|麻木|发烧|低烧|发热|症状|哪个科|挂什么科|看什么科|胸痛|胸闷|心悸|心跳|呼吸困难|晕厥|呕血|腹痛|肚子痛|胃痛|反酸|黑便|咳嗽|不舒服",
+        message,
+    ):
         matched.add("triage")
-    if re.search(r"想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|李明|王华|陈静|这个科|那个科|挂个号", message):
+    if re.search(r"想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|周磊|李明|王华|陈静|刘洋|这个科|那个科|挂个号", message):
         matched.add("appointment")
-    if re.search(r"医保|保险|报销|结算|自费|统筹", message):
+    if re.search(r"医保|保险|报销|报多少|结算|自费|统筹", message):
         matched.add("insurance")
 
     if not matched and messages:
@@ -286,7 +289,7 @@ def _run_worker_locally(
     if agent == "appointment":
         dept, from_triage = _infer_department_from_context(message, messages, handoff)
         urgency = str(handoff.get("triage_urgency") or "routine")
-        doc_name = next((n for n in ["张敏", "李明", "王华", "陈静"] if n in message), None)
+        doc_name = next((n for n in ["张敏", "周磊", "李明", "王华", "陈静", "刘洋"] if n in message), None)
         if re.search(r"出诊|排班|坐诊", message) or doc_name:
             tc_sched = execute_tool_with_audit(
                 "get_doctor_schedule",
