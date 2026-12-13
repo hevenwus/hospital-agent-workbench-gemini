@@ -48,6 +48,10 @@ class GuardrailSummary(BaseModel):
     output_reason: str | None = None
     fact_check_hint: str | None = None
     hitl_escalated: bool = False
+    pii_redacted_count: int = 0
+    pii_categories: list[str] = Field(default_factory=list)
+    prompt_injection_blocked: bool = False
+    guard_llm_checked: bool = False
 
 
 class ChatResponse(BaseModel):
@@ -61,6 +65,8 @@ class ChatResponse(BaseModel):
     latency_ms: int | None = None
     guardrails: GuardrailSummary | None = None
     trace_id: str | None = None
+    routing_reason: str | None = None
+    handoff_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class HITLDecision(BaseModel):
@@ -159,6 +165,11 @@ class TraceStep(BaseModel):
     node: str
     detail: str
     timestamp: str
+    input_summary: str | None = None
+    output_summary: str | None = None
+    state_diff: dict[str, Any] = Field(default_factory=dict)
+    duration_ms: int | None = None
+    status: Literal["ok", "blocked", "error", "hitl"] = "ok"
 
 
 class TraceRecord(BaseModel):
@@ -173,7 +184,50 @@ class TraceRecord(BaseModel):
     steps: list[TraceStep]
     latency_ms: int
     mode: Literal["llm", "rule_fallback"]
+    routing_reason: str | None = None
+    handoff_summary: dict[str, Any] = Field(default_factory=dict)
     created_at: str
+
+
+class AgentPerformanceStat(BaseModel):
+    agent: str
+    label: str
+    calls: int = 0
+    success_count: int = 0
+    error_count: int = 0
+    success_rate: float = 0.0
+    avg_duration_ms: float = 0.0
+    p95_duration_ms: int = 0
+    total_duration_ms: int = 0
+
+
+class MetricsResponse(BaseModel):
+    total_requests: int = 0
+    overall_success_rate: float = 1.0
+    critical_blocked_count: int = 0
+    prompt_injection_blocked_count: int = 0
+    hitl_escalated_count: int = 0
+    pii_redacted_total: int = 0
+    tool_calls_total: int = 0
+    tool_error_count: int = 0
+    tool_error_rate: float = 0.0
+    p50_latency_ms: int = 0
+    p95_latency_ms: int = 0
+    tracing_enabled: bool = False
+    langchain_project: str = "hospital-agent-workbench"
+    agent_usage: dict[str, int] = Field(default_factory=dict)
+    agent_stats: list[AgentPerformanceStat] = Field(default_factory=list)
+
+
+class TraceExportReport(BaseModel):
+    exported_at: str
+    version: str = "3.0.0"
+    total_traces: int
+    filters: dict[str, Any] = Field(default_factory=dict)
+    metrics: MetricsResponse
+    agent_stats: list[AgentPerformanceStat] = Field(default_factory=list)
+    mermaid: str
+    traces: list[TraceRecord] = Field(default_factory=list)
 
 
 class EvalCase(BaseModel):
@@ -206,3 +260,33 @@ class EvalReport(BaseModel):
     pass_rate: float
     metrics: dict[str, float]
     results: list[EvalCaseResult]
+
+
+DutyStatus = Literal["on_duty", "consulting", "scheduled"]
+
+
+class DoctorDutyRecord(BaseModel):
+    doctor_id: str
+    name: str
+    title: str
+    department: str
+    specialty: str
+    schedule: str
+    duty_status: DutyStatus
+    duty_label: str
+    consultation_room: str
+    available_slots: list[str] = Field(default_factory=list)
+    accepts_mdt: bool = True
+    updated_at: str
+
+
+class DoctorScheduleBoardResponse(BaseModel):
+    doctors: list[DoctorDutyRecord] = Field(default_factory=list)
+    departments: list[str] = Field(default_factory=list)
+    refreshed_at: str
+
+
+class DoctorDutyUpdateRequest(BaseModel):
+    duty_status: DutyStatus
+    consultation_room: str | None = Field(default=None, max_length=64)
+

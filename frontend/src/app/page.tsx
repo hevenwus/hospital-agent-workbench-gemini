@@ -1,15 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import { FlaskConical, Hospital, Stethoscope } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { CalendarClock, FlaskConical, Hospital, Stethoscope } from "lucide-react";
 import { ChatPanel } from "@/components/ChatPanel";
+import { DoctorDutyBoard } from "@/components/DoctorDutyBoard";
 import { HealthStatus } from "@/components/HealthStatus";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { WorkbenchToolsModal } from "@/components/WorkbenchToolsModal";
 import { getSession, listSessions } from "@/lib/api";
-import type { ChatMessage, SessionSummary } from "@/lib/types";
-import { uid } from "@/lib/utils";
+import type { ChatMessage, DoctorDutyRecord, SessionSummary } from "@/lib/types";
+import { cn, uid } from "@/lib/utils";
 
 type Store = Record<string, ChatMessage[]>;
 
@@ -20,7 +21,19 @@ export default function HomePage() {
   const [store, setStore] = useState<Store>({});
   const [activeId, setActiveId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [dutyBoardOpen, setDutyBoardOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [externalDraft, setExternalDraft] = useState<{
+    id: string;
+    text: string;
+    autoSend?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.innerWidth >= 1280) {
+      setDutyBoardOpen(true);
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -82,6 +95,36 @@ export default function HomePage() {
   }, [sessions, store, activeId]);
 
   const messages = activeId ? store[activeId] || [] : [];
+
+  const triageMatch = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role !== "assistant" || !m.handoff_summary) continue;
+      const dept =
+        typeof m.handoff_summary.recommended_department === "string"
+          ? m.handoff_summary.recommended_department
+          : null;
+      const doctor =
+        typeof m.handoff_summary.recommended_doctor === "string"
+          ? m.handoff_summary.recommended_doctor
+          : null;
+      if (dept || doctor) {
+        return { department: dept, doctor };
+      }
+    }
+    return { department: null, doctor: null };
+  }, [messages]);
+
+  const handleSelectDoctorFromBoard = useCallback((doc: DoctorDutyRecord) => {
+    setExternalDraft({
+      id: uid("draft"),
+      text: `我想咨询并预约${doc.department}的${doc.name}（${doc.title}，${doc.consultation_room}），请结合我的情况确认是否对症及当前可约号源。`,
+      autoSend: true,
+    });
+    if (typeof window !== "undefined" && window.innerWidth < 1280) {
+      setDutyBoardOpen(false);
+    }
+  }, []);
 
   const onMessagesChange = useCallback(
     (sessionId: string, next: ChatMessage[]) => {
@@ -149,9 +192,22 @@ export default function HomePage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setDutyBoardOpen((v) => !v)}
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
+              dutyBoardOpen
+                ? "border-hospital-500 bg-hospital-50 text-hospital-700"
+                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            )}
+          >
+            <CalendarClock className="h-3.5 w-3.5 text-hospital-600" />
+            <span className="hidden sm:inline">值班排班看板</span>
+          </button>
           <Link
             href="/doctor"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1.5 text-xs font-medium text-orange-800 hover:bg-orange-100"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1.5 text-xs font-medium text-orange-800 hover:bg-orange-100"
           >
             <Stethoscope className="h-3.5 w-3.5 text-orange-600" />
             <span className="hidden sm:inline">医生审方台</span>
@@ -159,7 +215,7 @@ export default function HomePage() {
           <button
             type="button"
             onClick={() => setToolsOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <FlaskConical className="h-3.5 w-3.5 text-hospital-600" />
             <span className="hidden sm:inline">Eval &amp; 链路</span>
@@ -168,7 +224,7 @@ export default function HomePage() {
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         <div
           className={`${sidebarOpen ? "block" : "hidden"} w-64 shrink-0 lg:block`}
         >
@@ -185,8 +241,20 @@ export default function HomePage() {
             messages={messages}
             onMessagesChange={onMessagesChange}
             onSessionMeta={onSessionMeta}
+            externalDraft={externalDraft}
+            onConsumeExternalDraft={() => setExternalDraft(null)}
           />
         </main>
+        {dutyBoardOpen && (
+          <aside className="fixed inset-y-14 right-0 z-30 w-full max-w-sm border-l border-slate-200 bg-white shadow-xl xl:static xl:z-auto xl:w-96 xl:max-w-none xl:shrink-0 xl:shadow-none">
+            <DoctorDutyBoard
+              compact
+              recommendedDepartment={triageMatch.department}
+              recommendedDoctor={triageMatch.doctor}
+              onSelectDoctor={handleSelectDoctorFromBoard}
+            />
+          </aside>
+        )}
       </div>
 
       <WorkbenchToolsModal

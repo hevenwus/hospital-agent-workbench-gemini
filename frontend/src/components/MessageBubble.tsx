@@ -49,23 +49,35 @@ export function MessageBubble({
         </div>
 
         {!isUser && (
-          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2">
-            <AgentPath path={message.agent_path} />
-            <RiskBadge level={message.risk_level} />
-            {typeof message.latency_ms === "number" && (
-              <span className="text-[11px] text-slate-400">
-                {message.latency_ms} ms
-              </span>
-            )}
-            {message.tool_calls && message.tool_calls.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowTools((v) => !v)}
-                className="text-[11px] text-hospital-700 underline-offset-2 hover:underline"
-              >
-                工具 {message.tool_calls.map((t) => t.name).join(", ")}{" "}
-                {showTools ? "▲" : "▼"}
-              </button>
+          <div className="mt-2 space-y-1 border-t border-slate-100 pt-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <AgentPath path={message.agent_path} />
+              <RiskBadge level={message.risk_level} />
+              {typeof message.latency_ms === "number" && (
+                <span className="text-[11px] text-slate-400">
+                  {message.latency_ms} ms
+                </span>
+              )}
+              {(message.guardrails?.pii_redacted_count || 0) > 0 && (
+                <span className="text-[11px] text-emerald-700">
+                  已脱敏 {message.guardrails?.pii_redacted_count} 处隐私
+                </span>
+              )}
+              {message.tool_calls && message.tool_calls.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowTools((v) => !v)}
+                  className="text-[11px] text-hospital-700 underline-offset-2 hover:underline"
+                >
+                  工具 {message.tool_calls.map((t) => t.name).join(", ")}{" "}
+                  {showTools ? "▲" : "▼"}
+                </button>
+              )}
+            </div>
+            {message.routing_reason && (
+              <div className="text-[11px] text-slate-500">
+                调度说明：{message.routing_reason}
+              </div>
             )}
           </div>
         )}

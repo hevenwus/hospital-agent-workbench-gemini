@@ -6,12 +6,15 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app import hitl_store
 from app.agents.checkpointer import get_checkpointer_backend
 from app.agents.eval import run_eval_suite
+from app.agents.his_client import get_his_client
+from app.agents.observability import compute_metrics, compute_metrics_from_records
+from app.agents.pii import redact_pii
 from app.agents.rag import get_knowledge_store
 from app.agents.supervisor import (
     get_hospital_graph,
@@ -19,7 +22,7 @@ from app.agents.supervisor import (
     run_hospital_agent,
     stream_hospital_agent,
 )
-from app.agents.traces import add_trace, list_traces
+from app.agents.traces import add_trace, list_traces, list_traces_filtered
 from app.auth import (
     AuthPrincipal,
     authenticate_doctor,
@@ -32,6 +35,7 @@ from app.auth import (
 from app.config import get_settings
 from app.db import list_audit_logs, list_chat_sessions, upsert_chat_session
 from app.models.schemas import (
+    AgentType,
     AuthMeResponse,
     AuthStatusResponse,
     ChatRequest,
@@ -39,14 +43,19 @@ from app.models.schemas import (
     ChatSessionSummary,
     ChatSessionsResponse,
     DoctorAuthRequest,
+    DoctorDutyRecord,
+    DoctorDutyUpdateRequest,
+    DoctorScheduleBoardResponse,
     EvalReport,
     HealthResponse,
     HITLDecision,
     HITLResponse,
+    MetricsResponse,
     PatientSessionRequest,
     RiskLevel,
     SessionHistory,
     TokenResponse,
+    TraceExportReport,
     TraceRecord,
 )
 
@@ -61,11 +70,12 @@ def _persist_chat_outcome(
     latency_ms: int,
     trace_id: str,
 ) -> ChatResponse:
+    safe_message = redact_pii(req.message).redacted_text
     if result.get("requires_hitl") and result.get("hitl_token"):
         hitl_store.save_pending(
             token=result["hitl_token"],
             session_id=session_id,
-            message=req.message,
+            message=safe_message,
             draft_reply=result["reply"],
             agent_path=result.get("agent_path") or [],
             risk_level=result.get("risk_level", "high"),
@@ -74,8 +84,8 @@ def _persist_chat_outcome(
 
     upsert_chat_session(
         session_id=session_id,
-        title=req.message[:22],
-        patient_id=req.patient_id,
+        title=safe_message[:22],
+        patient_id=None,
         last_risk=str(result.get("risk_level", "low")),
     )
 
@@ -83,7 +93,7 @@ def _persist_chat_outcome(
         TraceRecord(
             trace_id=trace_id,
             session_id=session_id,
-            user_message=req.message,
+            user_message=safe_message,
             agent_path=result.get("agent_path") or [],
             risk_level=RiskLevel(result.get("risk_level", "low")),
             requires_hitl=bool(result.get("requires_hitl")),
@@ -92,6 +102,8 @@ def _persist_chat_outcome(
             steps=result.get("steps") or [],
             latency_ms=latency_ms,
             mode=result.get("mode", "rule_fallback"),
+            routing_reason=result.get("routing_reason"),
+            handoff_summary=result.get("handoff_summary") or {},
             created_at=datetime.now(timezone.utc).isoformat(),
         )
     )
@@ -107,6 +119,8 @@ def _persist_chat_outcome(
         latency_ms=latency_ms,
         guardrails=result.get("guardrails"),
         trace_id=trace_id,
+        routing_reason=result.get("routing_reason"),
+        handoff_summary=result.get("handoff_summary") or {},
     )
 
 
@@ -115,7 +129,7 @@ async def health():
     settings = get_settings()
     return HealthResponse(
         status="healthy",
-        version="2.0.0",
+        version="3.0.0",
         env=settings.app_env,
         tracing_enabled=bool(settings.langchain_tracing_v2),
         llm_configured=settings.llm_configured,
@@ -481,14 +495,91 @@ async def get_session(session_id: str):
 
 
 @router.get("/traces")
-async def get_traces():
+async def get_traces(limit: int = Query(default=50, ge=1, le=200)):
     return {
-        "traces": [t.model_dump() for t in list_traces(20)],
+        "traces": [t.model_dump() for t in list_traces(limit)],
         "mermaid": get_mermaid_graph(),
     }
+
+
+@router.get("/traces/export", response_model=TraceExportReport)
+async def export_traces(
+    limit: int = Query(default=500, ge=1, le=2000),
+    agent: AgentType | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=200),
+    session_id: str | None = Query(default=None, max_length=128),
+):
+    agent_val = agent.value if agent else None
+    records = list_traces_filtered(
+        limit=limit,
+        agent=agent_val,
+        query=q,
+        session_id=session_id,
+    )
+    agg_metrics = compute_metrics_from_records(records)
+    now = datetime.now(timezone.utc)
+    report = TraceExportReport(
+        exported_at=now.isoformat(),
+        version="3.0.0",
+        total_traces=len(records),
+        filters={
+            "limit": limit,
+            "agent": agent_val or "all",
+            "q": q or "",
+            "session_id": session_id or "",
+        },
+        metrics=agg_metrics,
+        agent_stats=agg_metrics.agent_stats,
+        mermaid=get_mermaid_graph(),
+        traces=records,
+    )
+    filename = f"hospital-agent-traces-{now.strftime('%Y%m%d-%H%M%S')}.json"
+    return JSONResponse(
+        content=report.model_dump(mode="json"),
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/metrics", response_model=MetricsResponse)
+async def get_metrics():
+    return compute_metrics(200)
 
 
 @router.get("/eval", response_model=EvalReport)
 @router.post("/eval", response_model=EvalReport)
 async def run_eval():
     return run_eval_suite()
+
+
+@router.get("/doctors/schedules", response_model=DoctorScheduleBoardResponse)
+async def get_doctor_schedule_board(
+    department: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, max_length=32),
+):
+    his = get_his_client()
+    all_rows = his.get_duty_board()
+    departments = list(dict.fromkeys(r["department"] for r in all_rows))
+    filtered = his.get_duty_board(department=department, status=status)
+    return DoctorScheduleBoardResponse(
+        doctors=[DoctorDutyRecord(**r) for r in filtered],
+        departments=departments,
+        refreshed_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+@router.patch("/doctors/{doctor_id}/status", response_model=DoctorDutyRecord)
+async def update_doctor_duty_status(
+    doctor_id: str,
+    body: DoctorDutyUpdateRequest,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    his = get_his_client()
+    updated = his.update_doctor_duty_status(
+        doctor_id,
+        duty_status=body.duty_status,
+        consultation_room=body.consultation_room,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"未找到医生排班记录：{doctor_id}")
+    return DoctorDutyRecord(**updated)
+

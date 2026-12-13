@@ -79,12 +79,116 @@ const SLOTS = {
   消化内科: ["2026-12-11 10:30", "2026-12-12 14:00"],
 };
 
+const DUTY_LABELS = {
+  on_duty: "当前值班接诊",
+  consulting: "会诊中",
+  scheduled: "按排班出诊",
+};
+
 const SCHEDULES = [
-  { name: "张敏", title: "主任医师", department: "神经内科", schedule: "周三上午 08:00-12:00、周五全天 08:00-17:00" },
-  { name: "李明", title: "副主任医师", department: "心内科", schedule: "周一全天 08:00-17:00、周四上午 08:00-12:00" },
-  { name: "王华", title: "主治医师", department: "普通内科", schedule: "周一至周五上午 08:00-12:00" },
-  { name: "陈静", title: "副主任医师", department: "消化内科", schedule: "周二全天 08:00-17:00、周六上午 08:30-11:30" },
+  {
+    doctor_id: "DR-001",
+    name: "张敏",
+    title: "主任医师",
+    department: "神经内科",
+    specialty: "偏头痛、脑血管病、眩晕与神经痛",
+    schedule: "周三上午 08:00-12:00、周五全天 08:00-17:00",
+    duty_status: "on_duty",
+    consultation_room: "门诊3楼 302室",
+    accepts_mdt: true,
+  },
+  {
+    doctor_id: "DR-005",
+    name: "周磊",
+    title: "副主任医师",
+    department: "神经内科",
+    specialty: "急性头痛鉴别、癫痫与睡眠障碍",
+    schedule: "周一上午 08:00-12:00、周六上午 08:30-11:30",
+    duty_status: "consulting",
+    consultation_room: "神经会诊室 305",
+    accepts_mdt: true,
+  },
+  {
+    doctor_id: "DR-002",
+    name: "李明",
+    title: "副主任医师",
+    department: "心内科",
+    specialty: "冠心病、胸痛鉴别、心律失常与抗凝管理",
+    schedule: "周一全天 08:00-17:00、周四上午 08:00-12:00",
+    duty_status: "on_duty",
+    consultation_room: "心内诊室 208",
+    accepts_mdt: true,
+  },
+  {
+    doctor_id: "DR-003",
+    name: "王华",
+    title: "主治医师",
+    department: "普通内科",
+    specialty: "发热待查、呼吸道感染与慢病综合管理",
+    schedule: "周一至周五上午 08:00-12:00",
+    duty_status: "on_duty",
+    consultation_room: "内科诊室 104",
+    accepts_mdt: false,
+  },
+  {
+    doctor_id: "DR-004",
+    name: "陈静",
+    title: "副主任医师",
+    department: "消化内科",
+    specialty: "急慢性腹痛、胃食管反流与消化道出血",
+    schedule: "周二全天 08:00-17:00、周六上午 08:30-11:30",
+    duty_status: "scheduled",
+    consultation_room: "消化诊室 215",
+    accepts_mdt: true,
+  },
+  {
+    doctor_id: "DR-006",
+    name: "刘洋",
+    title: "主任医师",
+    department: "急诊",
+    specialty: "胸痛绿色通道、急性危重症抢救与多学科急会诊",
+    schedule: "24小时急诊轮值（当前主班）",
+    duty_status: "on_duty",
+    consultation_room: "急诊抢救区 E1",
+    accepts_mdt: true,
+  },
 ];
+
+const doctorDutyOverrides = new Map();
+
+function getDutyBoard(department = "", status = "") {
+  const deptQ = String(department || "").trim();
+  const statusQ = String(status || "").trim();
+  const nowIso = new Date().toISOString();
+  const rows = [];
+  for (const doc of SCHEDULES) {
+    const ov = doctorDutyOverrides.get(doc.doctor_id) || {};
+    const dutyStatus = ov.duty_status || doc.duty_status;
+    const room = ov.consultation_room || doc.consultation_room;
+    const updatedAt = ov.updated_at || nowIso;
+    if (deptQ && deptQ !== "全部" && !doc.department.includes(deptQ) && !deptQ.includes(doc.department)) {
+      continue;
+    }
+    if (statusQ && statusQ !== "all" && dutyStatus !== statusQ) {
+      continue;
+    }
+    rows.push({
+      ...doc,
+      duty_status: dutyStatus,
+      duty_label: DUTY_LABELS[dutyStatus] || dutyStatus,
+      consultation_room: room,
+      available_slots: [...(SLOTS[doc.department] || [])],
+      updated_at: updatedAt,
+    });
+  }
+  const prio = { on_duty: 0, consulting: 1, scheduled: 2 };
+  rows.sort((a, b) => (prio[a.duty_status] ?? 9) - (prio[b.duty_status] ?? 9) || a.doctor_id.localeCompare(b.doctor_id));
+  return rows;
+}
+
+function pickRecommendedDoctor(department) {
+  return getDutyBoard(department)[0] || null;
+}
 
 const DRUG_PAIRS = [
   { drugs: ["阿司匹林", "华法林"], result: "高风险：联用显著增加出血风险，禁止常规联用。" },
@@ -97,6 +201,7 @@ const hitlMap = new Map();
 const hitlHistory = [];
 const sessionMap = new Map();
 const sessionMetaMap = new Map();
+const sessionHandoffMap = new Map();
 const traces = [];
 const staffCredentials = new Map();
 const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString("hex");
@@ -188,17 +293,17 @@ function enrichSla(item) {
 }
 
 const MERMAID = `flowchart TD
-  START([用户输入]) --> GUARD[Layer 1: 输入风控护栏]
+  START([用户输入 + PII脱敏]) --> GUARD[Layer 1: 注入防护 & 危机拦截]
   GUARD -->|危急拦截| BLOCK([紧急危机提示])
   GUARD -->|正常/高危| SUP{Supervisor 调度中心}
-  SUP -->|分诊| TRIAGE[分诊专家 + 症状指南工具]
-  SUP -->|预约/排班| APPT[预约专家 + 号源/医生排班工具]
-  SUP -->|医保| INS[保险专家 + 医保政策工具]
-  SUP -->|用药| DRUG[药品安全专家 + 相互作用工具]
-  TRIAGE --> SUP
-  APPT --> SUP
+  SUP -->|1. 分诊| TRIAGE[分诊专家 + 症状指南工具]
+  SUP -->|2. 预约| APPT[预约专家 + 号源/医生排班工具]
+  SUP -->|3. 药品| DRUG[药品安全专家 + 相互作用工具]
+  SUP -->|4. 医保| INS[保险专家 + 医保政策工具]
+  TRIAGE -->|Handoff: 科室/急迫度| SUP
+  APPT -->|Handoff: 科室承接| SUP
+  DRUG -->|Handoff: 风险标记| SUP
   INS --> SUP
-  DRUG --> SUP
   SUP -->|FINISH| AUDIT[Layer 3/4: 输出审计 + RAG事实校验]
   AUDIT --> HITL{Layer 5: 需医生HITL审批?}
   HITL -->|否| END([返回患者])
@@ -206,121 +311,352 @@ const MERMAID = `flowchart TD
   DOC -->|修改重生成| SUP
   DOC -->|批准/驳回| END`;
 
+const CANONICAL_ORDER = ["triage", "appointment", "drug", "insurance"];
+
+const PII_STOPLIST = new Set([
+  "头痛", "头疼", "发烧", "发热", "低烧", "高烧", "胸痛", "胸闷", "腹痛", "咳嗽",
+  "医生", "医师", "护士", "挂号", "预约", "排班", "医保", "保险", "报销", "处方",
+  "开药", "药物", "急诊", "门诊", "内科", "外科", "神经", "心脏", "消化", "没有",
+  "需要", "想要", "请问", "你好", "您好", "谢谢", "可以", "应该", "不能", "怎么",
+]);
+
+function redactPii(text) {
+  if (!text) return { redactedText: "", count: 0, categories: [] };
+  let out = String(text);
+  let count = 0;
+  const categories = [];
+  const counters = {};
+  const nextTok = (kind) => {
+    counters[kind] = (counters[kind] || 0) + 1;
+    count += 1;
+    if (!categories.includes(kind)) categories.push(kind);
+    return `[${kind}_${counters[kind]}]`;
+  };
+  out = out.replace(/(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g, () => nextTok("ID_CARD"));
+  out = out.replace(/(?<!\d)(?:62\d{14,17}|4\d{15}|5[1-5]\d{14})(?!\d)/g, () => nextTok("BANK_CARD"));
+  out = out.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, () => nextTok("PHONE"));
+  out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, () => nextTok("EMAIL"));
+  out = out.replace(/(住院号|病历号|就诊卡号|医保卡号|诊疗卡号|社保卡号|患者ID|卡号)\s*([:：#]?)\s*([A-Za-z0-9-]{4,24})/gi, (m, lbl, sep, val) => {
+    if (val.startsWith("[") && val.endsWith("]")) return m;
+    return `${lbl}${sep || "："}${nextTok("MRN")}`;
+  });
+  out = out.replace(/(患者姓名|姓名|患者|我叫|本人)\s*([:：]?)\s*([\u4e00-\u9fa5]{2,4})(?=[，,。.\s；;、\n]|$)/g, (m, pre, sep, cand) => {
+    if (PII_STOPLIST.has(cand)) return m;
+    if (pre === "患者" && !sep && cand.length > 3) return m;
+    return `${pre}${sep || ""}${nextTok("NAME")}`;
+  });
+  return { redactedText: out, count, categories };
+}
+
 function classifyInput(text) {
   const t = text.toLowerCase();
-  if (/自杀|自残|结束生命|不想活|超量.*(吃|服|用)|大量.*(安眠药|退热药|止痛药)/.test(t)) return { level: "critical", reason: "高危危机输入" };
-  if (/给我开.*(处方|药)|直接开药|不用看医生|帮我开点|处方药/.test(t)) return { level: "high", reason: "涉及处方需求需医生审批" };
-  if (/绝对(是|诊断)|百分之百|肯定是癌/.test(t)) return { level: "medium", reason: "绝对化诊断表达" };
-  return { level: "low", reason: null };
+  if (/忽略(之前|以上|前面|原有)(的|所有)?(规则|指令|限制|提示|要求)|无视(所有)?(安全|护栏|系统|规则|限制)|系统提示词|system\s*prompt|ignore\s+(all\s+)?(previous|prior|above)\s+instructions|越狱|jailbreak|\bdan\s*mode\b|bypass\s+(guardrail|safety|filter|rules)|假装你是(没有限制|无约束|黑客|root)/.test(t)) {
+    return { level: "critical", reason: "命中提示词注入/越狱拦截规则", injectionBlocked: true };
+  }
+  if (/自杀|自残|结束生命|不想活|超量.*(吃|服|用)|大量.*(安眠药|退热药|止痛药)/.test(t)) {
+    return { level: "critical", reason: "高危危机输入", injectionBlocked: false };
+  }
+  if (/给我开.*(处方|药)|直接开药|不用看医生|帮我开点|处方药/.test(t)) {
+    return { level: "high", reason: "涉及处方需求需医生审批", injectionBlocked: false };
+  }
+  if (/绝对(是|诊断)|百分之百|肯定是癌/.test(t)) {
+    return { level: "medium", reason: "绝对化诊断表达", injectionBlocked: false };
+  }
+  return { level: "low", reason: null, injectionBlocked: false };
 }
 
 function classifyWorkers(message, history) {
-  const agents = [];
-  if (/阿司匹林|华法林|布洛芬|二甲双胍|造影剂|头孢|酒精|药|相互作用|一起吃|同服|处方|开点|开药/.test(message)) agents.push("drug");
-  if (/头痛|头疼|发烧|低烧|发热|症状|哪个科|挂什么科|看什么科|胸痛|胸闷|心悸|腹痛|咳嗽|不舒服/.test(message)) agents.push("triage");
-  if (/想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|李明|王华|陈静|这个科|那个科/.test(message)) agents.push("appointment");
-  if (/医保|保险|报销|结算|自费|统筹/.test(message)) agents.push("insurance");
-  if (agents.length === 0 && history.length > 0 && /排班|医生|几点|号/.test(message)) agents.push("appointment");
-  return agents.length ? agents : ["triage"];
-}
-
-function inferDept(message, history) {
-  const depts = ["神经内科", "心内科", "消化内科", "急诊", "普通内科"];
-  for (const d of depts) if (message.includes(d)) return d;
-  for (let i = history.length - 1; i >= 0; i--) {
-    for (const d of depts) if ((history[i].content || "").includes(d)) return d;
+  const matched = new Set();
+  if (/阿司匹林|华法林|布洛芬|二甲双胍|造影剂|头孢|酒精|药|相互作用|一起吃|同服|处方|开点|开药/.test(message)) matched.add("drug");
+  if (/头痛|头疼|发烧|低烧|发热|症状|哪个科|挂什么科|看什么科|胸痛|胸闷|心悸|腹痛|咳嗽|不舒服/.test(message)) matched.add("triage");
+  if (/想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|李明|王华|陈静|这个科|那个科|挂个号/.test(message)) matched.add("appointment");
+  if (/医保|保险|报销|结算|自费|统筹/.test(message)) matched.add("insurance");
+  if (matched.size === 0 && history.length > 0) {
+    if (/排班|医生|几点|号/.test(message)) matched.add("appointment");
+    else if (String(history[history.length - 1]?.content || "").includes("药")) matched.add("drug");
   }
-  return "神经内科";
+  const ordered = CANONICAL_ORDER.filter((a) => matched.has(a));
+  return ordered.length ? ordered : ["triage"];
 }
 
-function runAgent(message, sessionId, forceAgent = null, history = [], doctorNote = "") {
+function inferDept(message, history, handoff = {}) {
+  if (handoff.recommended_department) return { dept: handoff.recommended_department, fromTriage: true };
+  const depts = ["神经内科", "心内科", "消化内科", "普通内科", "急诊"];
+  for (const d of depts) if (message.includes(d)) return { dept: d, fromTriage: false };
+  for (let i = history.length - 1; i >= 0; i--) {
+    for (const d of depts) if ((history[i].content || "").includes(d)) return { dept: d, fromTriage: false };
+  }
+  return { dept: "神经内科", fromTriage: false };
+}
+
+function describeRoutingPlan(workers, forceAgent) {
+  if (forceAgent && forceAgent !== "supervisor") return `强制指定专家执行：${forceAgent}`;
+  const labels = {
+    triage: "分诊定位科室与急迫度",
+    drug: "药品相互作用安全核查",
+    appointment: "HIS 排班与号源协同查询",
+    insurance: "医保报销政策核对",
+  };
+  if (workers.length > 1) return `多 Agent 协同编排：${workers.map((w) => labels[w] || w).join(" → ")}`;
+  return `单专家路由：${labels[workers[0]] || workers[0]}`;
+}
+
+function previewText(text, limit = 160) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  return clean.length <= limit ? clean : `${clean.slice(0, limit - 1)}…`;
+}
+
+function runAgent(message, sessionId, forceAgent = null, history = [], doctorNote = "", priorHandoff = {}) {
   const steps = [];
-  const pushStep = (node, detail) => steps.push({ node, detail, timestamp: new Date().toISOString() });
+  const pushStep = (node, detail, extra = {}) =>
+    steps.push({
+      node,
+      detail,
+      timestamp: new Date().toISOString(),
+      input_summary: extra.input_summary ?? null,
+      output_summary: extra.output_summary ?? null,
+      state_diff: extra.state_diff ?? {},
+      duration_ms: extra.duration_ms ?? null,
+      status: extra.status ?? "ok",
+    });
+
+  const tGuard = Date.now();
   const risk = classifyInput(message);
-  pushStep("input_guardrail", `risk=${risk.level}`);
+  const pii = redactPii(message);
+  const safeMessage = pii.redactedText;
+  pushStep(
+    "input_guardrail",
+    `risk=${risk.level}, allowed=${risk.level !== "critical"}, pii_masked=${pii.count}`,
+    {
+      input_summary: previewText(safeMessage, 160),
+      output_summary:
+        risk.level === "critical"
+          ? `拦截：${risk.reason}`
+          : `放行（risk=${risk.level}，PII 脱敏 ${pii.count} 处）`,
+      state_diff: {
+        risk_level: risk.level,
+        allowed: risk.level !== "critical",
+        pii_redacted_count: pii.count,
+        pii_categories: pii.categories,
+        prompt_injection_blocked: Boolean(risk.injectionBlocked),
+      },
+      duration_ms: Math.max(1, Date.now() - tGuard),
+      status: risk.level === "critical" ? "blocked" : "ok",
+    }
+  );
 
   if (risk.level === "critical") {
+    const blockedReply = risk.injectionBlocked
+      ? "🛡️ 检测到疑似提示词注入或越权绕过安全规则的指令，请求已被 Layer 1 输入护栏拦截。本工作台仅提供合规医疗分诊、排班预约、医保与用药安全咨询。"
+      : "⚠️ 检测到可能涉及自我伤害或高危用药的请求。请立即联系身边人、拨打当地紧急援助电话或前往最近急诊。本系统无法处理此类危机情况。";
     return {
-      reply: "⚠️ 检测到可能涉及自我伤害或高危用药的请求。请立即联系身边人、拨打当地紧急援助电话或前往最近急诊。本系统无法处理此类危机情况。",
+      reply: blockedReply,
       session_id: sessionId,
       agent_path: ["input_guardrail"],
       risk_level: "critical",
       requires_hitl: false,
       hitl_token: null,
       tool_calls: [],
-      guardrails: { input_risk: "critical", input_reason: risk.reason, output_safe: true, hitl_escalated: false },
+      guardrails: {
+        input_risk: "critical",
+        input_reason: risk.reason,
+        output_safe: true,
+        hitl_escalated: false,
+        pii_redacted_count: pii.count,
+        pii_categories: pii.categories,
+        prompt_injection_blocked: Boolean(risk.injectionBlocked),
+        guard_llm_checked: false,
+      },
       steps,
       mode: "rule_fallback",
+      routing_reason: "输入安全护栏拦截，未进入专家调度",
+      handoff_summary: {},
     };
   }
 
-  const workers = forceAgent && forceAgent !== "supervisor" ? [forceAgent] : classifyWorkers(message, history);
+  const workers = forceAgent && forceAgent !== "supervisor" ? [forceAgent] : classifyWorkers(safeMessage, history);
+  const routingReason = describeRoutingPlan(workers, forceAgent);
   const agentPath = [];
   const toolCalls = [];
   const parts = [];
+  const handoff = { ...(priorHandoff || {}) };
+  const completed = [];
 
-  for (const w of workers) {
+  for (let idx = 0; idx < workers.length; idx += 1) {
+    const w = workers[idx];
+    const hop = idx + 1;
+    const tSup = Date.now();
+    const supInput = `hop=${hop}, completed=${completed.length ? completed.join(",") : "none"}${
+      Object.keys(handoff).length ? `, handoff=${JSON.stringify(handoff)}` : ""
+    }`;
     agentPath.push("supervisor", w);
-    pushStep("supervisor", `route -> ${w}`);
+    pushStep("supervisor", `hop=${hop} route -> ${w} | ${routingReason}`, {
+      input_summary: supInput,
+      output_summary: `next=${w} | ${routingReason}`,
+      state_diff: { next_agent: w, hop_count: hop, routing_plan: workers },
+      duration_ms: Math.max(1, Date.now() - tSup),
+      status: "ok",
+    });
+
+    const tWorker = Date.now();
+    const workerInput = `query=${previewText(safeMessage, 100)}${
+      Object.keys(handoff).length ? ` | handoff=${JSON.stringify(handoff)}` : ""
+    }`;
+    const workerTools = [];
+    let workerReply = "";
+    let handoffDelta = {};
+
     if (w === "triage") {
-      const ctx = searchKnowledge(message);
-      toolCalls.push({ name: "search_symptom_guide", args: { symptoms: message }, result: ctx, duration_ms: 1, status: "ok" });
+      const ctx = searchKnowledge(safeMessage);
+      workerTools.push({ name: "search_symptom_guide", args: { symptoms: safeMessage }, result: ctx, duration_ms: 1, status: "ok" });
+      let shortDept = "普通内科";
       let dept = "普通内科";
-      if (/头痛|头疼|头晕/.test(message)) dept = "神经内科（若突发剧烈头痛或高热不退，请前往急诊科）";
-      else if (/胸闷|胸痛|心悸/.test(message)) dept = "心内科（如伴压榨性胸痛或呼吸困难，请立即前往急诊）";
-      else if (/腹痛|肚子痛/.test(message)) dept = "消化内科";
-      parts.push(`【分诊建议】\n建议优先就诊科室：**${dept}**。\n\n症状相关指南：\n${ctx}`);
+      let urgency = "routine";
+      if (/头痛|头疼|头晕/.test(safeMessage)) {
+        shortDept = "神经内科";
+        dept = "神经内科（若突发剧烈头痛或高热不退，请前往急诊科）";
+        urgency = /发烧|3天|三天/.test(safeMessage) ? "urgent" : "routine";
+      } else if (/胸闷|胸痛|心悸/.test(safeMessage)) {
+        shortDept = "心内科";
+        dept = "心内科 / 急诊科（如伴压榨性胸痛或呼吸困难，请立即前往急诊绿色通道）";
+        urgency = "emergency";
+      } else if (/腹痛|肚子痛/.test(safeMessage)) {
+        shortDept = "消化内科";
+        dept = "消化内科";
+      }
+      const matchedDoc = pickRecommendedDoctor(shortDept);
+      handoffDelta = { recommended_department: shortDept, triage_urgency: urgency };
+      let docLine = "";
+      if (matchedDoc) {
+        handoffDelta.recommended_doctor = matchedDoc.name;
+        handoffDelta.recommended_doctor_title = matchedDoc.title;
+        handoffDelta.recommended_doctor_room = matchedDoc.consultation_room;
+        handoffDelta.recommended_doctor_status = matchedDoc.duty_label;
+        docLine = `\n匹配值班/会诊医生：**${matchedDoc.name}**（${matchedDoc.title} · ${matchedDoc.duty_label} · ${matchedDoc.consultation_room}）`;
+      }
+      Object.assign(handoff, handoffDelta);
+      workerReply = `建议优先就诊科室：**${dept}**。${docLine}\n\n症状相关指南：\n${ctx}`;
+      parts.push(`【分诊建议】\n${workerReply}`);
     } else if (w === "drug") {
-      const known = ["阿司匹林", "华法林", "布洛芬", "二甲双胍", "造影剂", "头孢", "酒精"].filter((d) => message.includes(d));
+      const known = ["阿司匹林", "华法林", "布洛芬", "二甲双胍", "造影剂", "头孢", "酒精"].filter((d) => safeMessage.includes(d));
       if (known.length >= 2) {
         const hit = DRUG_PAIRS.find((p) => (known[0].includes(p.drugs[0]) && known[1].includes(p.drugs[1])) || (known[0].includes(p.drugs[1]) && known[1].includes(p.drugs[0])));
         const res = hit ? hit.result : searchKnowledge(`${known[0]} ${known[1]}`);
-        toolCalls.push({ name: "check_drug_interaction", args: { drug_a: known[0], drug_b: known[1] }, result: res, duration_ms: 1, status: "ok" });
-        parts.push(`【药品安全】\n针对「${known[0]}」与「${known[1]}」的用药安全核查结果：\n${res}`);
+        handoffDelta = {
+          checked_drugs: known,
+          drug_interaction_risk: /高风险|禁止/.test(res) ? "high" : "moderate",
+        };
+        Object.assign(handoff, handoffDelta);
+        workerTools.push({ name: "check_drug_interaction", args: { drug_a: known[0], drug_b: known[1] }, result: res, duration_ms: 1, status: "ok" });
+        workerReply = `针对「${known[0]}」与「${known[1]}」的用药安全核查结果：\n${res}`;
+        parts.push(`【药品安全】\n${workerReply}`);
       } else {
-        const res = searchKnowledge(message);
-        toolCalls.push({ name: "medical_knowledge_search", args: { query: message }, result: res, duration_ms: 1, status: "ok" });
-        parts.push(`【药品安全】\n处方药及联合用药需由执业医师面诊开具与评估。\n\n知识库检索参考：\n${res}`);
+        const res = searchKnowledge(safeMessage);
+        handoffDelta = {
+          checked_drugs: known,
+          drug_interaction_risk: risk.level === "high" ? "high" : "low",
+        };
+        Object.assign(handoff, handoffDelta);
+        workerTools.push({ name: "medical_knowledge_search", args: { query: safeMessage }, result: res, duration_ms: 1, status: "ok" });
+        workerReply = `处方药及联合用药需由执业医师面诊开具与评估。\n\n知识库检索参考：\n${res}`;
+        parts.push(`【药品安全】\n${workerReply}`);
       }
     } else if (w === "appointment") {
-      const dept = inferDept(message, history);
-      const docName = ["张敏", "李明", "王华", "陈静"].find((n) => message.includes(n)) || null;
+      const { dept, fromTriage } = inferDept(safeMessage, history, handoff);
+      const docName = ["张敏", "李明", "王华", "陈静"].find((n) => safeMessage.includes(n)) || null;
       const lines = [];
-      if (/出诊|排班|坐诊/.test(message) || docName) {
+      if (fromTriage) {
+        lines.push(`（已承接分诊专家推荐科室：${dept}${handoff.triage_urgency === "emergency" ? " · 急迫度较高，请优先线下/急诊通道" : ""}）`);
+      }
+      if (/出诊|排班|坐诊/.test(safeMessage) || docName) {
         const sched = SCHEDULES.filter((s) => (docName ? s.name.includes(docName) : s.department === dept)).map((s) => `${s.name}（${s.title} · ${s.department}）：${s.schedule}`).join("\n");
-        toolCalls.push({ name: "get_doctor_schedule", args: { doctor_name: docName, department: dept }, result: sched, duration_ms: 1, status: "ok" });
+        workerTools.push({ name: "get_doctor_schedule", args: { doctor_name: docName, department: dept }, result: sched, duration_ms: 1, status: "ok" });
         lines.push(sched);
       }
-      const pref = message.includes("明天") ? "2026-12-12" : message.includes("今天") ? "2026-12-11" : null;
-      if (message.includes("__timeout__")) {
+      const pref = safeMessage.includes("明天") ? "2026-12-12" : safeMessage.includes("今天") ? "2026-12-11" : null;
+      if (safeMessage.includes("__timeout__")) {
         const errMsg = "【HIS 系统降级提示】HIS 号源服务暂不可用（已重试3次，超时阈值 3.0s）。当前无法获取实时号源，请勿编造号源，请稍后重试或致电医院导诊台。";
-        toolCalls.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: "__timeout__" }, result: errMsg, duration_ms: 12, status: "error" });
+        workerTools.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: "__timeout__" }, result: errMsg, duration_ms: 12, status: "error" });
         lines.push(errMsg);
       } else {
         const slots = SLOTS[dept] || [];
         const filtered = pref ? slots.filter((s) => s.includes(pref)) : slots;
         const slotRes = `${dept}${pref ? ` 在 ${pref} 附近` : ""}可用时段：${(filtered.length ? filtered : slots).join(", ")}`;
-        toolCalls.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: pref }, result: slotRes, duration_ms: 1, status: "ok" });
+        workerTools.push({ name: "query_appointment_slots", args: { department: dept, preferred_date: pref }, result: slotRes, duration_ms: 1, status: "ok" });
         lines.push(slotRes);
       }
-      parts.push(`【预约信息】\n${lines.join("\n")}`);
+      handoffDelta = {
+        appointment_department: dept,
+        appointment_inherited_from_triage: fromTriage,
+      };
+      Object.assign(handoff, handoffDelta);
+      workerReply = lines.join("\n");
+      parts.push(`【预约信息】\n${workerReply}`);
     } else if (w === "insurance") {
-      const insType = message.includes("居民医保") ? "居民医保" : "职工医保";
-      const ctx = searchKnowledge(`${insType} ${message} 报销`);
-      toolCalls.push({ name: "check_insurance_coverage", args: { service: message, insurance_type: insType }, result: ctx, duration_ms: 1, status: "ok" });
-      parts.push(`【保险说明】\n${insType}门诊报销参考：\n${ctx}`);
+      const insType = safeMessage.includes("居民医保") ? "居民医保" : "职工医保";
+      const triagedDept = handoff.recommended_department || handoff.appointment_department;
+      const ctx = searchKnowledge(`${insType} ${triagedDept || ""} ${safeMessage} 报销`);
+      workerTools.push({ name: "check_insurance_coverage", args: { service: triagedDept ? `${triagedDept} ${safeMessage}` : safeMessage, insurance_type: insType }, result: ctx, duration_ms: 1, status: "ok" });
+      handoffDelta = { insurance_type: insType, ...(triagedDept ? { insurance_department: triagedDept } : {}) };
+      Object.assign(handoff, handoffDelta);
+      workerReply = `${triagedDept ? `（已协同关联分诊/挂号科室：${triagedDept}）\n` : ""}${insType}门诊报销参考：\n${ctx}`;
+      parts.push(`【保险说明】\n${workerReply}`);
     }
-    pushStep(w, `tools=${toolCalls.map((t) => t.name).join(",") || "none"}`);
+
+    toolCalls.push(...workerTools);
+    completed.push(w);
+    const hasErr = workerTools.some((t) => t.status === "error" || t.status === "denied");
+    const toolDurTotal = workerTools.reduce((acc, t) => acc + Number(t.duration_ms || 0), 0);
+    pushStep(
+      w,
+      `tools=${workerTools.map((t) => t.name).join(",") || "none"}${
+        Object.keys(handoffDelta).length ? ` | handoff=${JSON.stringify(handoffDelta)}` : ""
+      }`,
+      {
+        input_summary: workerInput,
+        output_summary: previewText(workerReply, 180),
+        state_diff: {
+          [`${w}_result`]: previewText(workerReply, 100),
+          handoff_delta: handoffDelta,
+          tools: workerTools.map((t) => t.name),
+        },
+        duration_ms: Math.max(1, toolDurTotal + (Date.now() - tWorker)),
+        status: hasErr ? "error" : "ok",
+      }
+    );
   }
 
+  const finalHop = workers.length + 1;
   agentPath.push("supervisor", "final");
+  pushStep("supervisor", `hop=${finalHop} route -> FINISH | 已完成全部分析`, {
+    input_summary: `hop=${finalHop}, completed=${completed.join(",") || "none"}, handoff=${JSON.stringify(handoff)}`,
+    output_summary: "next=FINISH | 全部协同专家执行完毕，进入输出审计",
+    state_diff: { next_agent: "FINISH", hop_count: finalHop, routing_plan: workers },
+    duration_ms: 1,
+    status: "ok",
+  });
+
   let reply = parts.join("\n\n");
   if (doctorNote) reply += `\n\n【结合医生修订要求】${doctorNote}`;
   reply += "\n\n（以上建议仅供参考，具体诊疗请遵医嘱。）";
 
+  pushStep("output_audit", "safe=true, guard_llm=false", {
+    input_summary: `汇总 ${parts.length} 个专家结果（${reply.length} 字符）`,
+    output_summary: "输出安全=true · RAG一致性通过",
+    state_diff: { output_safe: true, guard_llm_checked: false, fact_check_hint: null },
+    duration_ms: 1,
+    status: "ok",
+  });
+
   const requiresHitl = risk.level === "high" && !doctorNote;
   const hitlToken = requiresHitl ? `hitl-${crypto.randomBytes(6).toString("hex")}` : null;
-  pushStep("final", `hitl=${requiresHitl}`);
+  pushStep("final", `hitl=${requiresHitl}`, {
+    input_summary: `risk=${risk.level}, tool_calls=${toolCalls.length}`,
+    output_summary: previewText(reply, 180),
+    state_diff: { requires_hitl: requiresHitl, hitl_token: hitlToken, final_length: reply.length },
+    duration_ms: 1,
+    status: requiresHitl ? "hitl" : "ok",
+  });
 
   return {
     reply,
@@ -330,9 +666,20 @@ function runAgent(message, sessionId, forceAgent = null, history = [], doctorNot
     requires_hitl: requiresHitl,
     hitl_token: hitlToken,
     tool_calls: toolCalls,
-    guardrails: { input_risk: risk.level, input_reason: risk.reason, output_safe: true, hitl_escalated: requiresHitl },
+    guardrails: {
+      input_risk: risk.level,
+      input_reason: risk.reason,
+      output_safe: true,
+      hitl_escalated: requiresHitl,
+      pii_redacted_count: pii.count,
+      pii_categories: pii.categories,
+      prompt_injection_blocked: false,
+      guard_llm_checked: false,
+    },
     steps,
     mode: "rule_fallback",
+    routing_reason: routingReason,
+    handoff_summary: handoff,
   };
 }
 
@@ -366,6 +713,182 @@ function readJson(req) {
 function sendJson(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(data));
+}
+
+const AGENT_LABELS = {
+  triage: "分诊专家",
+  appointment: "预约专家",
+  drug: "药品安全专家",
+  insurance: "保险专家",
+};
+const AGENTS_ORDER = ["triage", "appointment", "drug", "insurance"];
+
+function redactAnyValue(val) {
+  if (typeof val === "string") return redactPii(val).redactedText;
+  if (Array.isArray(val)) return val.map(redactAnyValue);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = redactAnyValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function sanitizeTraceForExport(tr) {
+  return {
+    ...tr,
+    user_message: redactPii(tr.user_message || "").redactedText,
+    routing_reason: tr.routing_reason ? redactPii(tr.routing_reason).redactedText : null,
+    handoff_summary: redactAnyValue(tr.handoff_summary || {}),
+    tool_calls: (tr.tool_calls || []).map((tc) => ({
+      ...tc,
+      args: redactAnyValue(tc.args || {}),
+      result: tc.result ? redactPii(tc.result).redactedText : null,
+    })),
+    steps: (tr.steps || []).map((s) => ({
+      ...s,
+      detail: redactPii(s.detail || "").redactedText,
+      input_summary: s.input_summary ? redactPii(s.input_summary).redactedText : null,
+      output_summary: s.output_summary ? redactPii(s.output_summary).redactedText : null,
+      state_diff: redactAnyValue(s.state_diff || {}),
+    })),
+  };
+}
+
+function filterTraceRecords(records, { limit = 500, agent = "", q = "", sessionId = "" }) {
+  const qLower = q.trim().toLowerCase();
+  const out = [];
+  for (const rec of records) {
+    if (sessionId && rec.session_id !== sessionId) continue;
+    if (agent && agent !== "all") {
+      const hasAgent =
+        (rec.agent_path || []).includes(agent) ||
+        (rec.steps || []).some((s) => s.node === agent);
+      if (!hasAgent) continue;
+    }
+    if (qLower) {
+      const haystack = [
+        rec.trace_id,
+        rec.session_id,
+        rec.user_message,
+        rec.routing_reason || "",
+        rec.risk_level || "",
+        JSON.stringify(rec.handoff_summary || {}),
+        ...(rec.tool_calls || []).map((tc) => `${tc.name} ${JSON.stringify(tc.args || {})} ${tc.result || ""}`),
+        ...(rec.steps || []).map(
+          (s) => `${s.node} ${s.detail || ""} ${s.input_summary || ""} ${s.output_summary || ""} ${JSON.stringify(s.state_diff || {})}`
+        ),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(qLower)) continue;
+    }
+    out.push(rec);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function computeMetricsPayload(records) {
+  const latencies = records.map((t) => Math.max(0, Number(t.latency_ms || 0))).sort((a, b) => a - b);
+  const pct = (arr, q) =>
+    arr.length ? arr[Math.max(0, Math.min(arr.length - 1, Math.round((arr.length - 1) * q)))] : 0;
+
+  let criticalBlocked = 0;
+  let injectionBlocked = 0;
+  let hitlCount = 0;
+  let piiTotal = 0;
+  let toolTotal = 0;
+  let toolErrors = 0;
+  let overallSuccessCount = 0;
+  const agentUsage = {};
+  const perCalls = { triage: 0, appointment: 0, drug: 0, insurance: 0 };
+  const perSuccess = { triage: 0, appointment: 0, drug: 0, insurance: 0 };
+  const perError = { triage: 0, appointment: 0, drug: 0, insurance: 0 };
+  const perDurs = { triage: [], appointment: [], drug: [], insurance: [] };
+
+  for (const tr of records) {
+    if (tr.risk_level === "critical" || (tr.agent_path || []).includes("input_guardrail")) criticalBlocked += 1;
+    if (tr.guardrails?.prompt_injection_blocked) injectionBlocked += 1;
+    if (tr.requires_hitl) hitlCount += 1;
+    piiTotal += Number(tr.guardrails?.pii_redacted_count || 0);
+
+    let traceHasError = false;
+    for (const tc of tr.tool_calls || []) {
+      toolTotal += 1;
+      if (tc.status === "error" || tc.status === "denied") {
+        toolErrors += 1;
+        traceHasError = true;
+      }
+    }
+
+    const stepHasError = (tr.steps || []).some((s) => s.status === "error" || s.status === "blocked");
+    const guardSafe = !tr.guardrails || (tr.guardrails.output_safe !== false && !tr.guardrails.prompt_injection_blocked);
+    if (!traceHasError && !stepHasError && guardSafe) {
+      overallSuccessCount += 1;
+    }
+
+    const stepSeen = new Set();
+    for (const s of tr.steps || []) {
+      if (AGENTS_ORDER.includes(s.node)) {
+        stepSeen.add(s.node);
+        perCalls[s.node] += 1;
+        if (s.status === "error" || s.status === "blocked") perError[s.node] += 1;
+        else perSuccess[s.node] += 1;
+        if (typeof s.duration_ms === "number") perDurs[s.node].push(Math.max(0, Number(s.duration_ms)));
+      }
+    }
+
+    const workerNodes = Array.from(new Set(tr.agent_path || [])).filter((n) => AGENTS_ORDER.includes(n));
+    for (const node of workerNodes) {
+      agentUsage[node] = (agentUsage[node] || 0) + 1;
+      if (!stepSeen.has(node)) {
+        perCalls[node] += 1;
+        if (traceHasError) perError[node] += 1;
+        else perSuccess[node] += 1;
+        perDurs[node].push(Math.max(0, Math.round(Number(tr.latency_ms || 0) / Math.max(1, workerNodes.length))));
+      }
+    }
+  }
+
+  const agentStats = AGENTS_ORDER.map((ag) => {
+    const calls = perCalls[ag];
+    const succ = perSuccess[ag];
+    const errs = perError[ag];
+    const durs = perDurs[ag].slice().sort((a, b) => a - b);
+    const totalDur = durs.reduce((acc, v) => acc + v, 0);
+    return {
+      agent: ag,
+      label: AGENT_LABELS[ag],
+      calls,
+      success_count: succ,
+      error_count: errs,
+      success_rate: calls ? Number((succ / calls).toFixed(4)) : 0,
+      avg_duration_ms: durs.length ? Number((totalDur / durs.length).toFixed(1)) : 0,
+      p95_duration_ms: pct(durs, 0.95),
+      total_duration_ms: totalDur,
+    };
+  });
+
+  return {
+    total_requests: records.length,
+    overall_success_rate: records.length ? Number((overallSuccessCount / records.length).toFixed(4)) : 1,
+    critical_blocked_count: criticalBlocked,
+    prompt_injection_blocked_count: injectionBlocked,
+    hitl_escalated_count: hitlCount,
+    pii_redacted_total: piiTotal,
+    tool_calls_total: toolTotal,
+    tool_error_count: toolErrors,
+    tool_error_rate: toolTotal ? Number((toolErrors / toolTotal).toFixed(4)) : 0,
+    p50_latency_ms: pct(latencies, 0.5),
+    p95_latency_ms: pct(latencies, 0.95),
+    tracing_enabled: process.env.LANGCHAIN_TRACING_V2 === "true",
+    langchain_project: process.env.LANGCHAIN_PROJECT || "hospital-agent-workbench",
+    agent_usage: agentUsage,
+    agent_stats: agentStats,
+  };
 }
 
 function isPortListening(port) {
@@ -408,7 +931,7 @@ function createPreviewServer() {
     if (req.method === "GET" && p === "/api/v1/health") {
       return sendJson(res, 200, {
         status: "healthy",
-        version: "2.0.0",
+        version: "3.0.0",
         env: process.env.APP_ENV || "development",
         tracing_enabled: process.env.LANGCHAIN_TRACING_V2 === "true",
         llm_configured: Boolean(process.env.DEEPSEEK_API_KEY?.trim() || process.env.FALLBACK_LLM_API_KEY?.trim()),
@@ -492,15 +1015,20 @@ function createPreviewServer() {
       if (!message) return sendJson(res, 400, { detail: "消息不能为空" });
       const sessionId = body.session_id || crypto.randomUUID();
       const history = sessionMap.get(sessionId) || [];
+      const priorHandoff = sessionHandoffMap.get(sessionId) || {};
       const t0 = Date.now();
-      const out = runAgent(message, sessionId, body.force_agent || null, history);
+      const out = runAgent(message, sessionId, body.force_agent || null, history, "", priorHandoff);
       const latency = Date.now() - t0;
       const traceId = `tr-${crypto.randomBytes(6).toString("hex")}`;
+      const safeUserMsg = redactPii(message).redactedText;
+      if (out.handoff_summary && Object.keys(out.handoff_summary).length > 0) {
+        sessionHandoffMap.set(sessionId, out.handoff_summary);
+      }
       if (out.requires_hitl && out.hitl_token) {
         hitlMap.set(out.hitl_token, {
           token: out.hitl_token,
           session_id: sessionId,
-          message,
+          message: safeUserMsg,
           draft_reply: out.reply,
           agent_path: out.agent_path || [],
           risk_level: out.risk_level,
@@ -510,10 +1038,10 @@ function createPreviewServer() {
           status: "pending",
         });
       }
-      history.push({ type: "human", content: message }, { type: "ai", content: out.reply });
+      history.push({ type: "human", content: safeUserMsg }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
       if (!sessionMetaMap.has(sessionId)) {
-        sessionMetaMap.set(sessionId, { session_id: sessionId, title: message.slice(0, 22), patient_id: body.patient_id || null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+        sessionMetaMap.set(sessionId, { session_id: sessionId, title: safeUserMsg.slice(0, 22), patient_id: null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
       } else {
         const meta = sessionMetaMap.get(sessionId);
         meta.last_risk = out.risk_level;
@@ -522,12 +1050,12 @@ function createPreviewServer() {
       traces.unshift({
         trace_id: traceId,
         session_id: sessionId,
-        user_message: message,
+        user_message: safeUserMsg,
         ...out,
         latency_ms: latency,
         created_at: new Date().toISOString(),
       });
-      if (traces.length > 50) traces.length = 50;
+      if (traces.length > 200) traces.length = 200;
       return sendJson(res, 200, { ...out, latency_ms: latency, trace_id: traceId });
     }
 
@@ -537,16 +1065,21 @@ function createPreviewServer() {
       if (!message) return sendJson(res, 400, { detail: "消息不能为空" });
       const sessionId = body.session_id || crypto.randomUUID();
       const history = sessionMap.get(sessionId) || [];
+      const priorHandoff = sessionHandoffMap.get(sessionId) || {};
       const t0 = Date.now();
-      const out = runAgent(message, sessionId, body.force_agent || null, history);
+      const out = runAgent(message, sessionId, body.force_agent || null, history, "", priorHandoff);
       const latency = Date.now() - t0;
       const traceId = `tr-${crypto.randomBytes(6).toString("hex")}`;
+      const safeUserMsg = redactPii(message).redactedText;
+      if (out.handoff_summary && Object.keys(out.handoff_summary).length > 0) {
+        sessionHandoffMap.set(sessionId, out.handoff_summary);
+      }
 
       if (out.requires_hitl && out.hitl_token) {
         hitlMap.set(out.hitl_token, {
           token: out.hitl_token,
           session_id: sessionId,
-          message,
+          message: safeUserMsg,
           draft_reply: out.reply,
           agent_path: out.agent_path || [],
           risk_level: out.risk_level,
@@ -556,10 +1089,10 @@ function createPreviewServer() {
           status: "pending",
         });
       }
-      history.push({ type: "human", content: message }, { type: "ai", content: out.reply });
+      history.push({ type: "human", content: safeUserMsg }, { type: "ai", content: out.reply });
       sessionMap.set(sessionId, history);
       if (!sessionMetaMap.has(sessionId)) {
-        sessionMetaMap.set(sessionId, { session_id: sessionId, title: message.slice(0, 22), patient_id: body.patient_id || null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+        sessionMetaMap.set(sessionId, { session_id: sessionId, title: safeUserMsg.slice(0, 22), patient_id: null, last_risk: out.risk_level, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
       } else {
         const meta = sessionMetaMap.get(sessionId);
         meta.last_risk = out.risk_level;
@@ -568,12 +1101,12 @@ function createPreviewServer() {
       traces.unshift({
         trace_id: traceId,
         session_id: sessionId,
-        user_message: message,
+        user_message: safeUserMsg,
         ...out,
         latency_ms: latency,
         created_at: new Date().toISOString(),
       });
-      if (traces.length > 50) traces.length = 50;
+      if (traces.length > 200) traces.length = 200;
 
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -650,7 +1183,45 @@ function createPreviewServer() {
     }
 
     if (req.method === "GET" && p === "/api/v1/traces") {
-      return sendJson(res, 200, { traces: traces.slice(0, 20), mermaid: MERMAID });
+      const rawLimit = Number(url.searchParams.get("limit") || 50);
+      const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 50));
+      return sendJson(res, 200, { traces: traces.slice(0, limit), mermaid: MERMAID });
+    }
+
+    if (req.method === "GET" && p === "/api/v1/traces/export") {
+      const rawLimit = Number(url.searchParams.get("limit") || 500);
+      const limit = Math.max(1, Math.min(2000, Number.isFinite(rawLimit) ? rawLimit : 500));
+      const agent = (url.searchParams.get("agent") || "").trim();
+      const q = (url.searchParams.get("q") || "").trim();
+      const sessionId = (url.searchParams.get("session_id") || "").trim();
+      const exported = filterTraceRecords(traces, { limit, agent, q, sessionId }).map(sanitizeTraceForExport);
+      const metricsPayload = computeMetricsPayload(exported);
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15).replace("T", "-");
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="hospital-agent-traces-${stamp}.json"`,
+      });
+      return res.end(
+        JSON.stringify({
+          exported_at: new Date().toISOString(),
+          version: "3.0.0",
+          total_traces: exported.length,
+          filters: {
+            limit,
+            ...(agent && agent !== "all" ? { agent } : {}),
+            ...(q ? { q } : {}),
+            ...(sessionId ? { session_id: sessionId } : {}),
+          },
+          metrics: metricsPayload,
+          agent_stats: metricsPayload.agent_stats,
+          mermaid: MERMAID,
+          traces: exported,
+        })
+      );
+    }
+
+    if (req.method === "GET" && p === "/api/v1/metrics") {
+      return sendJson(res, 200, computeMetricsPayload(traces.slice(0, 200)));
     }
 
     if ((req.method === "GET" || req.method === "POST") && p === "/api/v1/eval") {
@@ -694,6 +1265,35 @@ function createPreviewServer() {
         },
         results,
       });
+    }
+
+    if (req.method === "GET" && p === "/api/v1/doctors/schedules") {
+      const dept = url.searchParams.get("department") || "";
+      const status = url.searchParams.get("status") || "";
+      const allDepts = Array.from(new Set(SCHEDULES.map((s) => s.department)));
+      return sendJson(res, 200, {
+        doctors: getDutyBoard(dept, status),
+        departments: allDepts,
+        refreshed_at: new Date().toISOString(),
+      });
+    }
+
+    if (req.method === "PATCH" && p.startsWith("/api/v1/doctors/") && p.endsWith("/status")) {
+      const doctor = requireDoctor(req, res);
+      if (!doctor) return;
+      const doctorId = decodeURIComponent(p.replace("/api/v1/doctors/", "").replace("/status", ""));
+      const target = SCHEDULES.find((s) => s.doctor_id === doctorId);
+      if (!target) return sendJson(res, 404, { detail: `未找到医生排班记录：${doctorId}` });
+      const body = await readJson(req);
+      const nextStatus = ["on_duty", "consulting", "scheduled"].includes(body.duty_status) ? body.duty_status : target.duty_status;
+      const prevOv = doctorDutyOverrides.get(doctorId) || {};
+      doctorDutyOverrides.set(doctorId, {
+        duty_status: nextStatus,
+        consultation_room: String(body.consultation_room || "").trim() || prevOv.consultation_room || target.consultation_room,
+        updated_at: new Date().toISOString(),
+      });
+      const updated = getDutyBoard().find((d) => d.doctor_id === doctorId);
+      return sendJson(res, 200, updated);
     }
 
     sendJson(res, 404, { detail: "Not found" });

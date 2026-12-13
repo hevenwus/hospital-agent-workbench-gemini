@@ -5,6 +5,7 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  CalendarClock,
   CheckCircle2,
   Clock,
   KeyRound,
@@ -25,6 +26,7 @@ import {
 } from "@/lib/api";
 import type { HITLQueueItem, TraceRecord } from "@/lib/types";
 import { agentLabel, cn } from "@/lib/utils";
+import { DoctorDutyBoard } from "./DoctorDutyBoard";
 import { RiskBadge } from "./RiskBadge";
 
 function formatSlaRemaining(seconds?: number | null, breached?: boolean) {
@@ -55,6 +57,7 @@ export function DoctorWorkbench() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  const [workspaceView, setWorkspaceView] = useState<"hitl" | "schedule">("hitl");
   const [queueTab, setQueueTab] = useState<"pending" | "history">("pending");
   const [pendingItems, setPendingItems] = useState<HITLQueueItem[]>([]);
   const [historyItems, setHistoryItems] = useState<HITLQueueItem[]>([]);
@@ -213,14 +216,50 @@ export function DoctorWorkbench() {
         <div className="flex items-center gap-2">
           {isDoctor ? (
             <>
-              <span className="rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200">
+              <div
+                role="tablist"
+                aria-label="医生工作台视图切换"
+                className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workspaceView === "hitl"}
+                  onClick={() => setWorkspaceView("hitl")}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
+                    workspaceView === "hitl"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-orange-600" />
+                  HITL 审方队列 ({pendingItems.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workspaceView === "schedule"}
+                  onClick={() => setWorkspaceView("schedule")}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    workspaceView === "schedule"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  <CalendarClock className="h-3.5 w-3.5 text-hospital-600" />
+                  值班与会诊排班看板
+                </button>
+              </div>
+              <span className="hidden rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200 sm:inline-block">
                 执业医师：{userId}
               </span>
               <button
                 type="button"
                 onClick={() => void loadQueues()}
                 disabled={loadingQueue}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
               >
                 <RefreshCw
                   className={cn("h-3.5 w-3.5", loadingQueue && "animate-spin")}
@@ -230,7 +269,7 @@ export function DoctorWorkbench() {
               <button
                 type="button"
                 onClick={() => void signOut()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 退出医生登录
@@ -317,6 +356,10 @@ export function DoctorWorkbench() {
               </form>
             )}
           </div>
+        </main>
+      ) : workspaceView === "schedule" ? (
+        <main className="chat-scroll flex-1 overflow-y-auto p-5">
+          <DoctorDutyBoard doctorToken={token} />
         </main>
       ) : (
         <main className="flex min-h-0 flex-1 flex-col md:flex-row">

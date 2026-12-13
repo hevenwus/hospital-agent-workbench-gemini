@@ -16,6 +16,9 @@
 3. `003_phase2_auth_his.sql`（Phase 2 增量脚本）：
    - 为 `hitl_pending` 幂等新增 `sla_deadline`、`tool_calls`（JSONB）与 `updated_at`
    - 创建 `staff_credentials` 表用于安全存储医生审方口令 `scrypt` 哈希
+4. `004_phase3_compliance.sql`（Phase 3 增量脚本）：
+   - 为 `audit_logs` 新增 `pii_redacted_count`、`routing_reason`、`handoff_summary`、`prompt_injection_blocked`、`guard_llm_checked` 字段
+   - 新增 `prevent_audit_log_mutation()` 触发器，确保 `audit_logs` 仅支持追加写入、禁止篡改或删除
 
 ## 执行方式
 
@@ -25,6 +28,7 @@
 psql "$DATABASE_URL" -f sql/001_init_schema.sql
 psql "$DATABASE_URL" -f sql/002_seed_medical_docs.sql
 psql "$DATABASE_URL" -f sql/003_phase2_auth_his.sql
+psql "$DATABASE_URL" -f sql/004_phase3_compliance.sql
 ```
 
 ### 方式二：通过 Python 初始化脚本执行（推荐，可同时生成向量 Embedding 与 LangGraph Checkpoint 表）

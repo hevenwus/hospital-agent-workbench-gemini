@@ -20,6 +20,7 @@
 psql "$DATABASE_URL" -f sql/001_init_schema.sql
 psql "$DATABASE_URL" -f sql/002_seed_medical_docs.sql
 psql "$DATABASE_URL" -f sql/003_phase2_auth_his.sql
+psql "$DATABASE_URL" -f sql/004_phase3_compliance.sql
 ```
 
 2. **启动 Python 后端（`backend/`）**：
@@ -41,6 +42,7 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 - 接口文档：`http://127.0.0.1:8000/docs`
 - 运行 CLI Eval 评测：`python backend/eval/run_eval.py`
 - 运行单元测试：`pytest backend/tests/test_guardrails.py`
+- 运行多 Agent 协作集成测试（分诊 → 预约 → 药品安全）：`python backend/tests/test_multi_agent_workflow.py`（或 `pytest backend/tests/test_multi_agent_workflow.py -v`）
 
 3. **启动 Next.js 前端（`frontend/`）**：
 

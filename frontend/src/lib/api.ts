@@ -3,14 +3,19 @@ import type {
   ChatRequest,
   ChatResponse,
   ChatStreamEvent,
+  DoctorDutyRecord,
+  DoctorScheduleBoardResponse,
+  DutyStatus,
   EvalReport,
   HealthResponse,
   HITLDecision,
   HITLQueueItem,
   HITLResponse,
+  MetricsResponse,
   RemoteSessionSummary,
   SessionHistory,
   TokenResponse,
+  TraceExportReport,
   TraceRecord,
 } from "./types";
 
@@ -207,6 +212,58 @@ export function runEval() {
   return request<EvalReport>("/api/v1/eval", { method: "POST" });
 }
 
-export function getTraces() {
-  return request<{ traces: TraceRecord[]; mermaid: string }>("/api/v1/traces");
+export function getTraces(limit = 50) {
+  return request<{ traces: TraceRecord[]; mermaid: string }>(
+    `/api/v1/traces?limit=${encodeURIComponent(String(limit))}`
+  );
 }
+
+export function exportTracesReport(params?: {
+  limit?: number;
+  agent?: string;
+  q?: string;
+  session_id?: string;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set("limit", String(params.limit));
+  if (params?.agent && params.agent !== "all") qs.set("agent", params.agent);
+  if (params?.q?.trim()) qs.set("q", params.q.trim());
+  if (params?.session_id?.trim()) qs.set("session_id", params.session_id.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return request<TraceExportReport>(`/api/v1/traces/export${suffix}`);
+}
+
+export function getMetrics() {
+  return request<MetricsResponse>("/api/v1/metrics");
+}
+
+export function getDoctorSchedules(params?: {
+  department?: string;
+  status?: string;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.department && params.department !== "all") {
+    qs.set("department", params.department);
+  }
+  if (params?.status && params.status !== "all") {
+    qs.set("status", params.status);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return request<DoctorScheduleBoardResponse>(`/api/v1/doctors/schedules${suffix}`);
+}
+
+export function updateDoctorDutyStatus(
+  doctorId: string,
+  body: { duty_status: DutyStatus; consultation_room?: string | null },
+  token: string
+) {
+  return request<DoctorDutyRecord>(
+    `/api/v1/doctors/${encodeURIComponent(doctorId)}/status`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+    token
+  );
+}
+

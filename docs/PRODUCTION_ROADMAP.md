@@ -72,22 +72,24 @@
 
 ---
 
-### Phase 3：医疗合规、5 层护栏加固与 LangSmith 可观测（第 5～6 周）
+### Phase 3：多 Agent 协同调度、医疗合规与 5 层护栏可观测（已落地实现）
 
-**核心目标**：守住医疗安全底线，实现全链路可追溯、可审计、可告警。
+**核心目标**：完善分诊/用药/预约/保险多 Agent 协同调度与跨节点上下文交接，守住医疗安全底线，实现全链路可追溯、可审计、可观测。
 
-1. **PII 敏感信息脱敏中间件**
-   - 在 FastAPI 请求进入 LangGraph 前，通过 NER/正则脱敏患者姓名、身份证号、手机号、住院号等 PII 字段后再调用外部 LLM。
-2. **5 层安全护栏深度强化**
-   - **Layer 1 输入防护**：提示词注入 / 越狱检测 + 危急重症急救引导。
-   - **Layer 2 工具权限矩阵**：按角色与风险等级动态裁剪绑定给 Agent 的 `tools` 列表，高危写操作禁止 AI 直接执行。
-   - **Layer 3 独立语义审计**：使用低温度安全审查模型（`get_guard_llm()`）对输出草稿做二次合规复核。
-   - **Layer 4 强制事实校验**：涉及剂量、禁忌症或报销比例时强制核对 RAG 引用条目，无依据则降级转人工。
-   - **Layer 5 审计落库**：将 `trace_id`、护栏触发记录、工具耗时及医生签字写入不可篡改审计表 `audit_logs`。
-3. **LangSmith 与监控告警**
-   - 开启 `LANGCHAIN_TRACING_V2=true` 上报全链路 LangGraph Span，结合 Prometheus/Grafana 监控首字延迟（TTFT）、P95 耗时、Token 成本、危急拦截数与工具报错率。
+1. **多 Agent 协作工作流与 Supervisor 调度机制**
+   - [x] `backend/app/agents/supervisor.py` 升级为结构化协同编排：按规范化临床依赖顺序（`triage → drug → appointment → insurance`）调度，并在 `HospitalState.handoff_context` 中自动共享分诊科室、急迫度与药品风险标记（如患者仅描述症状未明说科室，预约专家与保险专家可自动承接分诊推荐科室），同时内置最大跳数防循环保护与 `routing_reason` 调度说明。
+2. **PII 敏感信息脱敏中间件**
+   - [x] 新增 `backend/app/agents/pii.py`：在请求进入 LangGraph 状态机、外部 LLM 调用及写入 `audit_logs` / `hitl_pending` 前，自动脱敏身份证号、手机号、邮箱、银行卡号、住院号/病历号及显式患者姓名。
+3. **5 层安全护栏深度强化**
+   - [x] **Layer 1 输入防护**：新增提示词注入 / 越狱指令检测与危急重症急救引导。
+   - [x] **Layer 2 工具权限矩阵**：新增 `filter_tools_by_permission` 按角色与风险等级动态裁剪绑定给 Agent 的 `tools` 列表，高危写操作禁止 AI 直接执行。
+   - [x] **Layer 3 独立语义审计**：`output_audit` 接入低温度安全审查模型（`get_guard_llm()`）进行二次合规复核，无密钥或超时场景自动降级本地规则审计。
+   - [x] **Layer 4 强制事实校验**：增强 `fact_check_hint` 校验，涉及剂量、禁忌症或报销比例时强制核对 RAG 引用条目，无依据则降级转人工（HITL）。
+   - [x] **Layer 5 审计落库**：通过 `sql/004_phase3_compliance.sql` 与 `traces.py` 将脱敏后请求、`trace_id`、`handoff_summary`、护栏触发记录及工具耗时写入不可篡改审计表 `audit_logs`（数据库级防篡改触发器）。
+4. **LangSmith 与监控观测**
+   - [x] 支持 `LANGCHAIN_TRACING_V2=true` 上报 LangGraph Span，并新增 `backend/app/agents/observability.py` 与 `GET /api/v1/metrics`（前端 `Phase 3 · 监控指标` 面板实时展示 P50/P95 延迟、PII 脱敏统计、危急/注入拦截数、HITL 升级数、工具报错率与各专家调用频次）。
 
-**Phase 3 验收标准**：外发 LLM 请求零明文 PII；LangSmith 与审计表可按 `trace_id` 100% 还原执行路径。
+**Phase 3 验收标准**：外发 LLM 请求及审计库零明文 PII；跨 Agent 分诊到预约/医保协同交接准确生效；提示词注入拦截与审计表不可篡改触发器就绪；`/api/v1/metrics` 可实时观测全链路指标。
 
 ---
 

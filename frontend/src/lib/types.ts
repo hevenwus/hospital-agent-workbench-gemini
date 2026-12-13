@@ -31,6 +31,10 @@ export interface GuardrailSummary {
   output_reason?: string | null;
   fact_check_hint?: string | null;
   hitl_escalated: boolean;
+  pii_redacted_count?: number;
+  pii_categories?: string[];
+  prompt_injection_blocked?: boolean;
+  guard_llm_checked?: boolean;
 }
 
 export interface ChatResponse {
@@ -44,6 +48,8 @@ export interface ChatResponse {
   latency_ms?: number | null;
   guardrails?: GuardrailSummary;
   trace_id?: string | null;
+  routing_reason?: string | null;
+  handoff_summary?: Record<string, unknown>;
 }
 
 export interface HITLDecision {
@@ -143,6 +149,8 @@ export interface ChatMessage {
   hitl_status?: "pending" | "approved" | "rejected" | "modified" | "expired";
   guardrails?: GuardrailSummary;
   trace_id?: string | null;
+  routing_reason?: string | null;
+  handoff_summary?: Record<string, unknown>;
   created_at: number;
 }
 
@@ -156,6 +164,11 @@ export interface TraceStep {
   node: string;
   detail: string;
   timestamp: string;
+  input_summary?: string | null;
+  output_summary?: string | null;
+  state_diff?: Record<string, unknown>;
+  duration_ms?: number | null;
+  status?: "ok" | "blocked" | "error" | "hitl";
 }
 
 export interface TraceRecord {
@@ -170,7 +183,55 @@ export interface TraceRecord {
   steps: TraceStep[];
   latency_ms: number;
   mode: "llm" | "rule_fallback";
+  routing_reason?: string | null;
+  handoff_summary?: Record<string, unknown>;
   created_at: string;
+}
+
+export interface AgentPerformanceStat {
+  agent: string;
+  label: string;
+  calls: number;
+  success_count: number;
+  error_count: number;
+  success_rate: number;
+  avg_duration_ms: number;
+  p95_duration_ms: number;
+  total_duration_ms: number;
+}
+
+export interface MetricsResponse {
+  total_requests: number;
+  overall_success_rate: number;
+  critical_blocked_count: number;
+  prompt_injection_blocked_count: number;
+  hitl_escalated_count: number;
+  pii_redacted_total: number;
+  tool_calls_total: number;
+  tool_error_count: number;
+  tool_error_rate: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  tracing_enabled: boolean;
+  langchain_project: string;
+  agent_usage: Record<string, number>;
+  agent_stats: AgentPerformanceStat[];
+}
+
+export interface TraceExportReport {
+  exported_at: string;
+  version: string;
+  total_traces: number;
+  filters: {
+    limit?: number;
+    agent?: string;
+    q?: string;
+    session_id?: string;
+  };
+  metrics: MetricsResponse;
+  agent_stats: AgentPerformanceStat[];
+  mermaid: string;
+  traces: TraceRecord[];
 }
 
 export interface EvalCaseResult {
@@ -215,3 +276,27 @@ export interface EvalReport {
   };
   results: EvalCaseResult[];
 }
+
+export type DutyStatus = "on_duty" | "consulting" | "scheduled";
+
+export interface DoctorDutyRecord {
+  doctor_id: string;
+  name: string;
+  title: string;
+  department: string;
+  specialty: string;
+  schedule: string;
+  duty_status: DutyStatus;
+  duty_label: string;
+  consultation_room: string;
+  available_slots: string[];
+  accepts_mdt: boolean;
+  updated_at: string;
+}
+
+export interface DoctorScheduleBoardResponse {
+  doctors: DoctorDutyRecord[];
+  departments: string[];
+  refreshed_at: string;
+}
+

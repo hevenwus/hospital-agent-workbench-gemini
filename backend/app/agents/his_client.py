@@ -33,32 +33,82 @@ _LOCAL_SLOTS: dict[str, list[str]] = {
     "消化内科": ["2026-12-11 10:30", "2026-12-12 14:00"],
 }
 
-_LOCAL_DOCTOR_SCHEDULES = [
+_DUTY_LABELS: dict[str, str] = {
+    "on_duty": "当前值班接诊",
+    "consulting": "会诊中",
+    "scheduled": "按排班出诊",
+}
+
+_LOCAL_DOCTOR_SCHEDULES: list[dict[str, Any]] = [
     {
+        "doctor_id": "DR-001",
         "name": "张敏",
         "title": "主任医师",
         "department": "神经内科",
+        "specialty": "偏头痛、脑血管病、眩晕与神经痛",
         "schedule": "周三上午 08:00-12:00、周五全天 08:00-17:00",
+        "duty_status": "on_duty",
+        "consultation_room": "门诊3楼 302室",
+        "accepts_mdt": True,
     },
     {
+        "doctor_id": "DR-005",
+        "name": "周磊",
+        "title": "副主任医师",
+        "department": "神经内科",
+        "specialty": "急性头痛鉴别、癫痫与睡眠障碍",
+        "schedule": "周一上午 08:00-12:00、周六上午 08:30-11:30",
+        "duty_status": "consulting",
+        "consultation_room": "神经会诊室 305",
+        "accepts_mdt": True,
+    },
+    {
+        "doctor_id": "DR-002",
         "name": "李明",
         "title": "副主任医师",
         "department": "心内科",
+        "specialty": "冠心病、胸痛鉴别、心律失常与抗凝管理",
         "schedule": "周一全天 08:00-17:00、周四上午 08:00-12:00",
+        "duty_status": "on_duty",
+        "consultation_room": "心内诊室 208",
+        "accepts_mdt": True,
     },
     {
+        "doctor_id": "DR-003",
         "name": "王华",
         "title": "主治医师",
         "department": "普通内科",
+        "specialty": "发热待查、呼吸道感染与慢病综合管理",
         "schedule": "周一至周五上午 08:00-12:00",
+        "duty_status": "on_duty",
+        "consultation_room": "内科诊室 104",
+        "accepts_mdt": False,
     },
     {
+        "doctor_id": "DR-004",
         "name": "陈静",
         "title": "副主任医师",
         "department": "消化内科",
+        "specialty": "急慢性腹痛、胃食管反流与消化道出血",
         "schedule": "周二全天 08:00-17:00、周六上午 08:30-11:30",
+        "duty_status": "scheduled",
+        "consultation_room": "消化诊室 215",
+        "accepts_mdt": True,
+    },
+    {
+        "doctor_id": "DR-006",
+        "name": "刘洋",
+        "title": "主任医师",
+        "department": "急诊",
+        "specialty": "胸痛绿色通道、急性危重症抢救与多学科急会诊",
+        "schedule": "24小时急诊轮值（当前主班）",
+        "duty_status": "on_duty",
+        "consultation_room": "急诊抢救区 E1",
+        "accepts_mdt": True,
     },
 ]
+
+_DOCTOR_STATUS_OVERRIDES: dict[str, dict[str, Any]] = {}
 
 _LOCAL_DRUG_INTERACTIONS = {
     frozenset(["阿司匹林", "华法林"]): "高风险：联用显著增加出血风险，禁止常规联用。",
@@ -217,6 +267,67 @@ class HISClient:
             elif not doc_q and not dept_q:
                 matches.append(d)
         return {"source": "his_local_adapter", "schedules": matches}
+
+    def get_duty_board(
+        self,
+        *,
+        department: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        dept_q = (department or "").strip()
+        status_q = (status or "").strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows: list[dict[str, Any]] = []
+        for doc in _LOCAL_DOCTOR_SCHEDULES:
+            override = _DOCTOR_STATUS_OVERRIDES.get(doc["doctor_id"]) or {}
+            duty_status = str(override.get("duty_status") or doc["duty_status"])
+            room = str(override.get("consultation_room") or doc["consultation_room"])
+            updated_at = str(override.get("updated_at") or now_iso)
+            if dept_q and dept_q != "全部" and dept_q not in doc["department"] and doc["department"] not in dept_q:
+                continue
+            if status_q and status_q != "all" and duty_status != status_q:
+                continue
+            rows.append(
+                {
+                    **doc,
+                    "duty_status": duty_status,
+                    "duty_label": _DUTY_LABELS.get(duty_status, duty_status),
+                    "consultation_room": room,
+                    "available_slots": list(_LOCAL_SLOTS.get(doc["department"], [])),
+                    "updated_at": updated_at,
+                }
+            )
+        priority = {"on_duty": 0, "consulting": 1, "scheduled": 2}
+        rows.sort(key=lambda r: (priority.get(r["duty_status"], 9), r["doctor_id"]))
+        return rows
+
+    def update_doctor_duty_status(
+        self,
+        doctor_id: str,
+        *,
+        duty_status: str,
+        consultation_room: str | None = None,
+    ) -> dict[str, Any] | None:
+        target = next((d for d in _LOCAL_DOCTOR_SCHEDULES if d["doctor_id"] == doctor_id), None)
+        if not target:
+            return None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prev = _DOCTOR_STATUS_OVERRIDES.get(doctor_id) or {}
+        _DOCTOR_STATUS_OVERRIDES[doctor_id] = {
+            "duty_status": duty_status,
+            "consultation_room": (consultation_room or "").strip()
+            or prev.get("consultation_room")
+            or target["consultation_room"],
+            "updated_at": now_iso,
+        }
+        board = self.get_duty_board()
+        return next((r for r in board if r["doctor_id"] == doctor_id), None)
+
+    def pick_recommended_doctor(self, department: str) -> dict[str, Any] | None:
+        matches = self.get_duty_board(department=department)
+        if not matches:
+            return None
+        return matches[0]
 
     def book_appointment(
         self,

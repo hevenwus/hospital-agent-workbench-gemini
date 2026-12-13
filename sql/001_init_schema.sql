@@ -71,19 +71,30 @@ CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions (updated_a
 
 -- 4. Tamper-evident Execution & Guardrail Audit Logs
 CREATE TABLE IF NOT EXISTS audit_logs (
-    trace_id      TEXT PRIMARY KEY,
-    session_id    TEXT NOT NULL,
-    user_message  TEXT NOT NULL,
-    agent_path    TEXT[] NOT NULL DEFAULT '{}',
-    risk_level    TEXT NOT NULL DEFAULT 'low',
-    requires_hitl BOOLEAN NOT NULL DEFAULT FALSE,
-    tool_calls    JSONB NOT NULL DEFAULT '[]'::jsonb,
-    guardrails    JSONB NOT NULL DEFAULT '{}'::jsonb,
-    steps         JSONB NOT NULL DEFAULT '[]'::jsonb,
-    latency_ms    INTEGER NOT NULL DEFAULT 0,
-    mode          TEXT NOT NULL DEFAULT 'rule_fallback',
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    trace_id                 TEXT PRIMARY KEY,
+    session_id               TEXT NOT NULL,
+    user_message             TEXT NOT NULL,
+    agent_path               TEXT[] NOT NULL DEFAULT '{}',
+    risk_level               TEXT NOT NULL DEFAULT 'low',
+    requires_hitl            BOOLEAN NOT NULL DEFAULT FALSE,
+    tool_calls               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    guardrails               JSONB NOT NULL DEFAULT '{}'::jsonb,
+    steps                    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    latency_ms               INTEGER NOT NULL DEFAULT 0,
+    mode                     TEXT NOT NULL DEFAULT 'rule_fallback',
+    pii_redacted_count       INTEGER NOT NULL DEFAULT 0,
+    routing_reason           TEXT,
+    handoff_summary          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prompt_injection_blocked BOOLEAN NOT NULL DEFAULT FALSE,
+    guard_llm_checked        BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS pii_redacted_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS routing_reason TEXT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS handoff_summary JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prompt_injection_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS guard_llm_checked BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_session ON audit_logs (session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);

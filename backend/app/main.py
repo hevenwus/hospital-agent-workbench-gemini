@@ -27,7 +27,7 @@ app = FastAPI(
         "多 Agent 医院工作台：分诊/预约/保险/药品 + 5 层护栏 + "
         "LangGraph Supervisor + Postgres/pgvector + LangSmith + Eval"
     ),
-    version="1.2.0",
+    version="3.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -92,13 +92,14 @@ async def shutdown():
 async def root():
     return {
         "service": "医院 Agent 工作台",
-        "version": "1.2.0",
+        "version": "3.0.0",
         "docs": "/docs",
         "health": "/api/v1/health",
         "health_detail": "/api/v1/health/detail",
         "chat_stream": "/api/v1/chat/stream",
         "sessions": "/api/v1/sessions",
         "hitl_pending": "/api/v1/hitl/pending",
+        "metrics": "/api/v1/metrics",
         "eval": "/api/v1/eval",
         "traces": "/api/v1/traces",
     }

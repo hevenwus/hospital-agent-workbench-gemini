@@ -84,19 +84,30 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions (updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
-    trace_id      TEXT PRIMARY KEY,
-    session_id    TEXT NOT NULL,
-    user_message  TEXT NOT NULL,
-    agent_path    TEXT[] NOT NULL DEFAULT '{}',
-    risk_level    TEXT NOT NULL DEFAULT 'low',
-    requires_hitl BOOLEAN NOT NULL DEFAULT FALSE,
-    tool_calls    JSONB NOT NULL DEFAULT '[]'::jsonb,
-    guardrails    JSONB NOT NULL DEFAULT '{}'::jsonb,
-    steps         JSONB NOT NULL DEFAULT '[]'::jsonb,
-    latency_ms    INTEGER NOT NULL DEFAULT 0,
-    mode          TEXT NOT NULL DEFAULT 'rule_fallback',
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    trace_id                 TEXT PRIMARY KEY,
+    session_id               TEXT NOT NULL,
+    user_message             TEXT NOT NULL,
+    agent_path               TEXT[] NOT NULL DEFAULT '{}',
+    risk_level               TEXT NOT NULL DEFAULT 'low',
+    requires_hitl            BOOLEAN NOT NULL DEFAULT FALSE,
+    tool_calls               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    guardrails               JSONB NOT NULL DEFAULT '{}'::jsonb,
+    steps                    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    latency_ms               INTEGER NOT NULL DEFAULT 0,
+    mode                     TEXT NOT NULL DEFAULT 'rule_fallback',
+    pii_redacted_count       INTEGER NOT NULL DEFAULT 0,
+    routing_reason           TEXT,
+    handoff_summary          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prompt_injection_blocked BOOLEAN NOT NULL DEFAULT FALSE,
+    guard_llm_checked        BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS pii_redacted_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS routing_reason TEXT;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS handoff_summary JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prompt_injection_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS guard_llm_checked BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_session ON audit_logs (session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
@@ -291,11 +302,14 @@ def init_schema() -> bool:
         return False
     sql_text = _load_sql_file("001_init_schema.sql") or SCHEMA_SQL
     phase2_sql = _load_sql_file("003_phase2_auth_his.sql")
+    phase3_sql = _load_sql_file("004_phase3_compliance.sql")
     try:
         with pool.connection() as conn:
             ok = _run_sql_script(conn, sql_text, "init_schema(sql/001_init_schema.sql)")
             if ok and phase2_sql:
                 ok = _run_sql_script(conn, phase2_sql, "init_schema(sql/003_phase2_auth_his.sql)")
+            if ok and phase3_sql:
+                ok = _run_sql_script(conn, phase3_sql, "init_schema(sql/004_phase3_compliance.sql)")
     except Exception as e:
         logger.exception("init_schema failed: %s", e)
         return False
@@ -434,15 +448,21 @@ def save_audit_log(record: dict[str, Any]) -> bool:
     pool = get_pool()
     if pool is None:
         return False
+    guardrails_obj = record.get("guardrails") or {}
     try:
         with pool.connection() as conn:
             conn.execute(
                 """
                 INSERT INTO audit_logs (
                     trace_id, session_id, user_message, agent_path, risk_level,
-                    requires_hitl, tool_calls, guardrails, steps, latency_ms, mode, created_at
+                    requires_hitl, tool_calls, guardrails, steps, latency_ms, mode,
+                    pii_redacted_count, routing_reason, handoff_summary,
+                    prompt_injection_blocked, guard_llm_checked, created_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, COALESCE(%s, NOW()))
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s,
+                    %s, %s, %s::jsonb, %s, %s, COALESCE(%s, NOW())
+                )
                 ON CONFLICT (trace_id) DO NOTHING
                 """,
                 (
@@ -453,10 +473,15 @@ def save_audit_log(record: dict[str, Any]) -> bool:
                     str(record.get("risk_level") or "low"),
                     bool(record.get("requires_hitl")),
                     json.dumps(record.get("tool_calls") or [], ensure_ascii=False),
-                    json.dumps(record.get("guardrails") or {}, ensure_ascii=False),
+                    json.dumps(guardrails_obj, ensure_ascii=False),
                     json.dumps(record.get("steps") or [], ensure_ascii=False),
                     int(record.get("latency_ms") or 0),
                     record.get("mode") or "rule_fallback",
+                    int(guardrails_obj.get("pii_redacted_count") or 0),
+                    record.get("routing_reason"),
+                    json.dumps(record.get("handoff_summary") or {}, ensure_ascii=False),
+                    bool(guardrails_obj.get("prompt_injection_blocked")),
+                    bool(guardrails_obj.get("guard_llm_checked")),
                     record.get("created_at"),
                 ),
             )
@@ -475,7 +500,9 @@ def list_audit_logs(limit: int = 20) -> list[dict[str, Any]]:
             rows = conn.execute(
                 """
                 SELECT trace_id, session_id, user_message, agent_path, risk_level,
-                       requires_hitl, tool_calls, guardrails, steps, latency_ms, mode, created_at
+                       requires_hitl, tool_calls, guardrails, steps, latency_ms, mode,
+                       pii_redacted_count, routing_reason, handoff_summary,
+                       prompt_injection_blocked, guard_llm_checked, created_at
                 FROM audit_logs
                 ORDER BY created_at DESC
                 LIMIT %s
@@ -497,6 +524,8 @@ def list_audit_logs(limit: int = 20) -> list[dict[str, Any]]:
                     "steps": r.get("steps") or [],
                     "latency_ms": int(r.get("latency_ms") or 0),
                     "mode": r.get("mode") or "rule_fallback",
+                    "routing_reason": r.get("routing_reason"),
+                    "handoff_summary": r.get("handoff_summary") or {},
                     "created_at": (
                         r["created_at"].isoformat()
                         if hasattr(r.get("created_at"), "isoformat")

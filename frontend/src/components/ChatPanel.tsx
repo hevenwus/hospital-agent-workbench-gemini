@@ -27,11 +27,15 @@ export function ChatPanel({
   messages,
   onMessagesChange,
   onSessionMeta,
+  externalDraft,
+  onConsumeExternalDraft,
 }: {
   sessionId: string | null;
   messages: ChatMessage[];
   onMessagesChange: (sessionId: string, messages: ChatMessage[]) => void;
   onSessionMeta: (meta: SessionSummary) => void;
+  externalDraft?: { id: string; text: string; autoSend?: boolean } | null;
+  onConsumeExternalDraft?: () => void;
 }) {
   const [input, setInput] = useState("");
   const [forceAgent, setForceAgent] = useState<"" | AgentType>("");
@@ -40,10 +44,23 @@ export function ChatPanel({
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const consumedDraftIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
+
+  useEffect(() => {
+    if (!externalDraft || consumedDraftIdRef.current === externalDraft.id) return;
+    consumedDraftIdRef.current = externalDraft.id;
+    if (externalDraft.autoSend && !loading) {
+      void send(externalDraft.text);
+    } else {
+      setInput(externalDraft.text);
+      inputRef.current?.focus();
+    }
+    onConsumeExternalDraft?.();
+  });
 
   const send = async (text: string) => {
     const content = text.trim();
@@ -95,6 +112,8 @@ export function ChatPanel({
           res.requires_hitl && res.hitl_token ? "pending" : undefined,
         guardrails: res.guardrails,
         trace_id: res.trace_id,
+        routing_reason: res.routing_reason,
+        handoff_summary: res.handoff_summary,
         created_at: Date.now(),
       };
 

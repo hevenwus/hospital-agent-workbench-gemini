@@ -44,6 +44,82 @@ body {
   }
 }
 
+@keyframes trace-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes trace-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes trace-step-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .animate-fade-in {
-  animation: fade-in 0.25s ease-out;
+  animation: fade-in 0.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-trace-modal {
+  animation: trace-modal-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-trace-panel {
+  animation: trace-panel-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-trace-step {
+  animation: trace-step-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.trace-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.22s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.18s ease-out;
+}
+
+.trace-accordion[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.trace-accordion > div {
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in,
+  .animate-trace-modal,
+  .animate-trace-panel,
+  .animate-trace-step {
+    animation: none;
+  }
+
+  .trace-accordion {
+    transition: none;
+  }
 }
