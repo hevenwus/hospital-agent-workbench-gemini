@@ -220,6 +220,15 @@ def test_sse_stream_multi_agent_events() -> None:
     final_data = next(d for ev, d in events if ev == "final")
     assert final_data["handoff_summary"]["recommended_department"] == "神经内科"
     assert final_data["handoff_summary"]["drug_interaction_risk"] == "high"
+    assert "__RESET__" not in final_data["agent_path"]
+    assert all(not (isinstance(s, dict) and s.get("__reset__")) for s in final_data["steps"])
+    assert all(not (isinstance(tc, dict) and tc.get("__reset__")) for tc in final_data["tool_calls"])
+    assert len(final_data["steps"]) >= 5
+    assert final_data["steps"][0]["node"] == "input_guardrail"
+    assert all(
+        {"node", "detail", "timestamp"}.issubset(step.keys())
+        for step in final_data["steps"]
+    )
 
 
 def test_multi_turn_memory_forced_routing_and_max_hop_guard() -> None:

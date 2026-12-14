@@ -55,16 +55,19 @@ def _merge_handoff(left: dict[str, Any] | None, right: dict[str, Any] | None) ->
     return merged
 
 
+def _is_reset_marker(item: Any) -> bool:
+    return item == "__RESET__" or (
+        isinstance(item, dict) and item.get("__reset__") is True
+    )
+
+
 def _turn_list_reducer(left: list[Any] | None, right: list[Any] | None) -> list[Any]:
     """Accumulate items within a single turn while allowing clean per-turn resets across checkpointer turns."""
     if right is None:
         return list(left or [])
-    if right and (
-        right[0] == "__RESET__"
-        or (isinstance(right[0], dict) and right[0].get("__reset__") is True)
-    ):
-        return list(right[1:])
-    return list(left or []) + list(right)
+    if right and _is_reset_marker(right[0]):
+        return [item for item in right[1:] if not _is_reset_marker(item)]
+    return [item for item in list(left or []) + list(right) if not _is_reset_marker(item)]
 
 
 class HospitalState(TypedDict):
@@ -1003,6 +1006,9 @@ def run_hospital_agent(
     result = graph.invoke(initial, config=config)
 
     risk_level = RiskLevel(result.get("risk_level") or initial["risk_level"])
+    clean_agent_path = [a for a in result.get("agent_path", []) if not _is_reset_marker(a)]
+    clean_tool_calls = [t for t in result.get("tool_calls_log", []) if not _is_reset_marker(t)]
+    clean_steps = [s for s in result.get("steps_log", []) if not _is_reset_marker(s)]
     tool_calls = [
         ToolCallInfo(
             name=t.get("name", ""),
@@ -1011,9 +1017,9 @@ def run_hospital_agent(
             duration_ms=t.get("duration_ms"),
             status=t.get("status", "ok"),
         )
-        for t in result.get("tool_calls_log", [])
+        for t in clean_tool_calls
     ]
-    steps = [TraceStep(**s) for s in result.get("steps_log", [])]
+    steps = [TraceStep(**s) for s in clean_steps]
     guardrails_summary = GuardrailSummary(
         input_risk=risk_level,
         input_reason=result.get("input_reason"),
@@ -1031,7 +1037,7 @@ def run_hospital_agent(
         "reply": result.get("final_reply")
         or (result["messages"][-1].content if result.get("messages") else ""),
         "session_id": session_id,
-        "agent_path": result.get("agent_path", []),
+        "agent_path": clean_agent_path,
         "risk_level": risk_level.value,
         "requires_hitl": result.get("requires_hitl", False),
         "hitl_token": result.get("hitl_token"),
@@ -1084,7 +1090,9 @@ def stream_hospital_agent(
 
     agent_path: list[str] = []
     tool_calls_raw: list[dict[str, Any]] = []
-    steps_raw: list[dict[str, Any]] = list(initial["steps_log"])
+    steps_raw: list[dict[str, Any]] = [
+        s for s in initial["steps_log"] if not _is_reset_marker(s)
+    ]
     merged: dict[str, Any] = dict(initial)
 
     for chunk in graph.stream(initial, config=config, stream_mode="updates"):
@@ -1101,7 +1109,9 @@ def stream_hospital_agent(
                 },
             }
             if update.get("agent_path"):
-                agent_path.extend(update["agent_path"])
+                agent_path.extend(
+                    a for a in update["agent_path"] if not _is_reset_marker(a)
+                )
             if update.get("handoff_context"):
                 merged["handoff_context"] = _merge_handoff(
                     merged.get("handoff_context"),
@@ -1109,10 +1119,14 @@ def stream_hospital_agent(
                 )
             if update.get("tool_calls_log"):
                 for tc in update["tool_calls_log"]:
+                    if _is_reset_marker(tc):
+                        continue
                     tool_calls_raw.append(tc)
                     yield {"event": "tool_call", "data": tc}
             if update.get("steps_log"):
-                steps_raw.extend(update["steps_log"])
+                steps_raw.extend(
+                    s for s in update["steps_log"] if not _is_reset_marker(s)
+                )
             for k, v in update.items():
                 if k not in ("messages", "agent_path", "handoff_context", "tool_calls_log", "steps_log"):
                     merged[k] = v
@@ -1127,8 +1141,9 @@ def stream_hospital_agent(
             status=t.get("status", "ok"),
         )
         for t in tool_calls_raw
+        if not _is_reset_marker(t)
     ]
-    steps = [TraceStep(**s) for s in steps_raw]
+    steps = [TraceStep(**s) for s in steps_raw if not _is_reset_marker(s)]
     guardrails_summary = GuardrailSummary(
         input_risk=risk_level,
         input_reason=merged.get("input_reason"),
