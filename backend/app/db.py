@@ -1,10 +1,11 @@
-"""PostgreSQL connection pool and business tables (HITL / knowledge / sessions / audit)."""
+"""PostgreSQL 18 + pgvector connection pool, schema bootstrap, and domain persistence helpers."""
 from __future__ import annotations
 
 import atexit
 import json
 import logging
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Generator
 
@@ -15,7 +16,8 @@ logger = logging.getLogger("hospital-agent.db")
 _pool = None
 _pool_failed = False
 
-_SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SQL_DIR = _REPO_ROOT / "sql"
 
 SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -73,13 +75,16 @@ CREATE INDEX IF NOT EXISTS idx_medical_docs_keywords_gin ON medical_docs USING g
 CREATE INDEX IF NOT EXISTS idx_medical_docs_embedding_hnsw ON medical_docs USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS chat_sessions (
-    session_id  TEXT PRIMARY KEY,
-    title       TEXT NOT NULL,
-    patient_id  TEXT,
-    last_risk   TEXT NOT NULL DEFAULT 'low',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    session_id      TEXT PRIMARY KEY,
+    title           TEXT NOT NULL,
+    patient_id      TEXT,
+    last_risk       TEXT NOT NULL DEFAULT 'low',
+    handoff_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS handoff_summary JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions (updated_at DESC);
 
@@ -164,17 +169,90 @@ ALTER TABLE mdt_invitations ADD COLUMN IF NOT EXISTS timeline JSONB NOT NULL DEF
 
 CREATE INDEX IF NOT EXISTS idx_mdt_invitations_created ON mdt_invitations (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mdt_invitations_doctor ON mdt_invitations (doctor_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS his_doctor_schedules (
+    doctor_id         TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    title             TEXT NOT NULL,
+    department        TEXT NOT NULL,
+    specialty         TEXT NOT NULL DEFAULT '',
+    schedule          TEXT NOT NULL,
+    duty_status       TEXT NOT NULL DEFAULT 'scheduled' CHECK (duty_status IN ('on_duty', 'consulting', 'scheduled')),
+    consultation_room TEXT NOT NULL DEFAULT '',
+    accepts_mdt       BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS his_department_slots (
+    slot_id      TEXT PRIMARY KEY,
+    department   TEXT NOT NULL,
+    slot_time    TEXT NOT NULL,
+    time_period  TEXT NOT NULL DEFAULT '上午',
+    total_quota  INTEGER NOT NULL DEFAULT 20 CHECK (total_quota >= 1),
+    booked_count INTEGER NOT NULL DEFAULT 0 CHECK (booked_count >= 0),
+    is_available BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE his_department_slots ADD COLUMN IF NOT EXISTS time_period TEXT NOT NULL DEFAULT '上午';
+ALTER TABLE his_department_slots ADD COLUMN IF NOT EXISTS total_quota INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE his_department_slots ADD COLUMN IF NOT EXISTS booked_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS his_drug_interactions (
+    interaction_id TEXT PRIMARY KEY,
+    drug_a         TEXT NOT NULL,
+    drug_b         TEXT NOT NULL,
+    severity       TEXT NOT NULL DEFAULT 'high',
+    description    TEXT NOT NULL,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS his_insurance_policies (
+    policy_id           TEXT PRIMARY KEY,
+    insurance_type      TEXT NOT NULL UNIQUE,
+    reimbursement_ratio TEXT NOT NULL,
+    summary             TEXT NOT NULL,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS his_appointments (
+    idempotency_key TEXT PRIMARY KEY,
+    reservation_id  TEXT NOT NULL UNIQUE,
+    patient_id      TEXT NOT NULL,
+    department      TEXT NOT NULL,
+    slot_time       TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'reserved',
+    source          TEXT NOT NULL DEFAULT 'his_db',
+    reserved_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+    case_id        TEXT PRIMARY KEY,
+    input          TEXT NOT NULL,
+    expect_agents  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    expect_tools   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    expect_risk    TEXT,
+    expect_blocked BOOLEAN NOT NULL DEFAULT FALSE,
+    expect_hitl    BOOLEAN,
+    tags           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sort_order     INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
-def _split_sql_statements(sql_text: str) -> list[str]:
-    """Split a .sql script into single statements.
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
-    The PostgreSQL extended/prepared protocol accepts exactly one command per
-    query, so schema scripts must be executed statement by statement. This
-    splitter is aware of line/block comments, quoted strings and dollar-quoted
-    bodies (used by PL/pgSQL functions), so ``;`` inside them is handled.
-    """
+
+def _iso_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+
+def _split_sql_statements(sql_text: str) -> list[str]:
+    """Split a PostgreSQL .sql script into single statements while preserving $$...$$ blocks."""
     statements: list[str] = []
     buf: list[str] = []
     i, n = 0, len(sql_text)
@@ -248,11 +326,6 @@ def _split_sql_statements(sql_text: str) -> list[str]:
 
 
 def _run_sql_script(conn: Any, sql_text: str, label: str) -> bool:
-    """Execute a multi-statement SQL script one statement at a time.
-
-    ``prepare=False`` forces the simple/extended protocol without a prepared
-    statement, which is what makes multi-statement scripts legal here.
-    """
     statements = _split_sql_statements(sql_text)
     failures: list[str] = []
     for idx, stmt in enumerate(statements, 1):
@@ -297,7 +370,7 @@ def get_pool():
     conninfo = _conninfo()
     if not conninfo:
         _pool_failed = True
-        logger.warning("DATABASE_URL not set; DB features disabled")
+        logger.warning("DATABASE_URL is not configured; PostgreSQL persistence unavailable.")
         return None
 
     try:
@@ -311,9 +384,6 @@ def get_pool():
             kwargs={
                 "autocommit": True,
                 "row_factory": dict_row,
-                # Cached plans are unusable against multi-statement scripts;
-                # schema/seed scripts therefore run with prepare=False (see
-                # _run_sql_script).
                 "prepare_threshold": 0,
             },
             open=True,
@@ -323,12 +393,12 @@ def get_pool():
         return _pool
     except Exception as e:
         _pool_failed = True
-        logger.exception("Failed to create pool: %s", e)
+        logger.exception("Failed to create PostgreSQL pool: %s", e)
         return None
 
 
 def close_pool() -> None:
-    """Close the pool explicitly (avoids PythonFinalizationError at shutdown)."""
+    """Close PostgreSQL pool cleanly."""
     global _pool
     pool, _pool = _pool, None
     if pool is not None:
@@ -343,7 +413,7 @@ def close_pool() -> None:
 def db_conn() -> Generator[Any, None, None]:
     pool = get_pool()
     if pool is None:
-        raise RuntimeError("PostgreSQL unavailable")
+        raise RuntimeError("PostgreSQL unavailable (check DATABASE_URL)")
     with pool.connection() as conn:
         yield conn
 
@@ -352,10 +422,12 @@ def init_schema() -> bool:
     pool = get_pool()
     if pool is None:
         return False
+
     sql_text = _load_sql_file("001_init_schema.sql") or SCHEMA_SQL
     phase2_sql = _load_sql_file("003_phase2_auth_his.sql")
     phase3_sql = _load_sql_file("004_phase3_compliance.sql")
     phase4_sql = _load_sql_file("005_patient_records_mdt.sql")
+    phase5_sql = _load_sql_file("006_his_and_seed_data.sql")
     try:
         with pool.connection() as conn:
             ok = _run_sql_script(conn, sql_text, "init_schema(sql/001_init_schema.sql)")
@@ -365,14 +437,39 @@ def init_schema() -> bool:
                 ok = _run_sql_script(conn, phase3_sql, "init_schema(sql/004_phase3_compliance.sql)")
             if ok and phase4_sql:
                 ok = _run_sql_script(conn, phase4_sql, "init_schema(sql/005_patient_records_mdt.sql)")
+            if ok and phase5_sql:
+                ok = _run_sql_script(conn, phase5_sql, "init_schema(sql/006_his_and_seed_data.sql)")
     except Exception as e:
         logger.exception("init_schema failed: %s", e)
         return False
     if ok:
-        logger.info(
-            "Schema ready (hitl_pending, staff_credentials, medical_docs, chat_sessions, audit_logs, patient_records, mdt_invitations)"
-        )
+        logger.info("PostgreSQL schema & seed tables ready")
     return ok
+
+
+def run_seed_sql() -> bool:
+    pool = get_pool()
+    if pool is None:
+        return False
+
+    ok = True
+    for fname in ("002_seed_medical_docs.sql", "006_his_and_seed_data.sql"):
+        sql_text = _load_sql_file(fname)
+        if not sql_text:
+            continue
+        try:
+            with pool.connection() as conn:
+                if not _run_sql_script(conn, sql_text, f"run_seed_sql(sql/{fname})"):
+                    ok = False
+        except Exception as e:
+            logger.exception("run_seed_sql(%s) failed: %s", fname, e)
+            ok = False
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Staff Credentials
+# ---------------------------------------------------------------------------
 
 
 def get_staff_credential(role: str = "doctor") -> dict[str, Any] | None:
@@ -416,22 +513,9 @@ def claim_staff_credential(role: str, passcode_hash: str, claimed_by: str) -> bo
         return False
 
 
-def run_seed_sql() -> bool:
-    pool = get_pool()
-    if pool is None:
-        return False
-    sql_text = _load_sql_file("002_seed_medical_docs.sql")
-    if not sql_text:
-        return False
-    try:
-        with pool.connection() as conn:
-            ok = _run_sql_script(conn, sql_text, "run_seed_sql(sql/002_seed_medical_docs.sql)")
-    except Exception as e:
-        logger.exception("run_seed_sql failed: %s", e)
-        return False
-    if ok:
-        logger.info("Seeded medical_docs via sql/002_seed_medical_docs.sql")
-    return ok
+# ---------------------------------------------------------------------------
+# Chat Sessions & Audit Logs
+# ---------------------------------------------------------------------------
 
 
 def upsert_chat_session(
@@ -439,17 +523,19 @@ def upsert_chat_session(
     title: str,
     patient_id: str | None = None,
     last_risk: str = "low",
+    handoff_summary: dict[str, Any] | None = None,
 ) -> bool:
     pool = get_pool()
     if pool is None:
         return False
     clean_title = (title or "新会话").strip()[:80] or "新会话"
+    handoff_json = json.dumps(handoff_summary or {}, ensure_ascii=False)
     try:
         with pool.connection() as conn:
             conn.execute(
                 """
-                INSERT INTO chat_sessions (session_id, title, patient_id, last_risk)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO chat_sessions (session_id, title, patient_id, last_risk, handoff_summary)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
                 ON CONFLICT (session_id) DO UPDATE SET
                     title = CASE
                         WHEN chat_sessions.title = '新会话' OR chat_sessions.title = ''
@@ -458,9 +544,14 @@ def upsert_chat_session(
                     END,
                     patient_id = COALESCE(EXCLUDED.patient_id, chat_sessions.patient_id),
                     last_risk = EXCLUDED.last_risk,
+                    handoff_summary = CASE
+                        WHEN EXCLUDED.handoff_summary <> '{}'::jsonb
+                        THEN EXCLUDED.handoff_summary
+                        ELSE chat_sessions.handoff_summary
+                    END,
                     updated_at = NOW()
                 """,
-                (session_id, clean_title, patient_id, last_risk),
+                (session_id, clean_title, patient_id, last_risk, handoff_json),
             )
         return True
     except Exception as e:
@@ -476,7 +567,7 @@ def list_chat_sessions(limit: int = 50) -> list[dict[str, Any]]:
         with pool.connection() as conn:
             rows = conn.execute(
                 """
-                SELECT session_id, title, patient_id, last_risk, created_at, updated_at
+                SELECT session_id, title, patient_id, last_risk, handoff_summary, created_at, updated_at
                 FROM chat_sessions
                 ORDER BY updated_at DESC
                 LIMIT %s
@@ -489,6 +580,7 @@ def list_chat_sessions(limit: int = 50) -> list[dict[str, Any]]:
                 "title": r["title"],
                 "patient_id": r.get("patient_id"),
                 "last_risk": r.get("last_risk") or "low",
+                "handoff_summary": r.get("handoff_summary") or {},
                 "created_at": str(r.get("created_at") or ""),
                 "updated_at": str(r.get("updated_at") or ""),
             }
@@ -564,38 +656,35 @@ def list_audit_logs(limit: int = 20) -> list[dict[str, Any]]:
                 """,
                 (limit,),
             ).fetchall()
-        results: list[dict[str, Any]] = []
-        for r in rows or []:
-            results.append(
-                {
-                    "trace_id": r["trace_id"],
-                    "session_id": r["session_id"],
-                    "user_message": r["user_message"],
-                    "agent_path": r.get("agent_path") or [],
-                    "risk_level": r.get("risk_level") or "low",
-                    "requires_hitl": bool(r.get("requires_hitl")),
-                    "tool_calls": r.get("tool_calls") or [],
-                    "guardrails": r.get("guardrails") or {},
-                    "steps": r.get("steps") or [],
-                    "latency_ms": int(r.get("latency_ms") or 0),
-                    "mode": r.get("mode") or "rule_fallback",
-                    "routing_reason": r.get("routing_reason"),
-                    "handoff_summary": r.get("handoff_summary") or {},
-                    "created_at": (
-                        r["created_at"].isoformat()
-                        if hasattr(r.get("created_at"), "isoformat")
-                        else str(r.get("created_at") or "")
-                    ),
-                }
-            )
-        return results
+        return [
+            {
+                "trace_id": r["trace_id"],
+                "session_id": r["session_id"],
+                "user_message": r["user_message"],
+                "agent_path": r.get("agent_path") or [],
+                "risk_level": r.get("risk_level") or "low",
+                "requires_hitl": bool(r.get("requires_hitl")),
+                "tool_calls": r.get("tool_calls") or [],
+                "guardrails": r.get("guardrails") or {},
+                "steps": r.get("steps") or [],
+                "latency_ms": int(r.get("latency_ms") or 0),
+                "mode": r.get("mode") or "rule_fallback",
+                "routing_reason": r.get("routing_reason"),
+                "handoff_summary": r.get("handoff_summary") or {},
+                "created_at": _iso_str(r.get("created_at")) or "",
+            }
+            for r in (rows or [])
+        ]
     except Exception as e:
         logger.warning("list_audit_logs failed: %s", e)
         return []
 
 
 def ping() -> dict[str, Any]:
-    info: dict[str, Any] = {"configured": bool(_conninfo()), "ok": False}
+    info: dict[str, Any] = {"configured": bool(_conninfo()), "ok": False, "backend": "postgresql"}
+    if not info["configured"]:
+        info["error"] = "DATABASE_URL not set"
+        return info
     try:
         with db_conn() as conn:
             row = conn.execute("SELECT version() AS v").fetchone()
@@ -611,6 +700,413 @@ def ping() -> dict[str, Any]:
     except Exception as e:
         info["error"] = str(e)
     return info
+
+
+# ---------------------------------------------------------------------------
+# HIS Master Data & Policies (PostgreSQL)
+# ---------------------------------------------------------------------------
+
+
+def list_his_slots_db(department: str | None = None) -> list[dict[str, Any]]:
+    dept_q = (department or "").strip()
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT slot_id, department, slot_time, time_period, total_quota,
+                       booked_count, is_available, sort_order, updated_at
+                FROM his_department_slots
+                WHERE is_available = TRUE
+                ORDER BY department, sort_order ASC, slot_time ASC
+                """
+            ).fetchall()
+        records = [dict(r) for r in (rows or [])]
+    except Exception as e:
+        logger.warning("list_his_slots_db failed: %s", e)
+        return []
+
+    if not dept_q:
+        return records
+    exact = [r for r in records if r["department"] == dept_q]
+    if exact:
+        return exact
+    return [r for r in records if dept_q in r["department"] or r["department"] in dept_q]
+
+
+def get_his_slot_load_stats_db(department: str | None = None) -> list[dict[str, Any]]:
+    dept_q = (department or "").strip()
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT department,
+                       time_period,
+                       COUNT(*) AS slot_count,
+                       COALESCE(SUM(total_quota), 0) AS total_quota,
+                       COALESCE(SUM(booked_count), 0) AS booked_count
+                FROM his_department_slots
+                GROUP BY department, time_period
+                ORDER BY department ASC,
+                         CASE time_period
+                             WHEN '上午' THEN 1
+                             WHEN '下午' THEN 2
+                             WHEN '24小时' THEN 3
+                             ELSE 4
+                         END
+                """
+            ).fetchall()
+    except Exception as e:
+        logger.warning("get_his_slot_load_stats_db failed: %s", e)
+        return []
+
+    stats: list[dict[str, Any]] = []
+    for r in rows or []:
+        dept = str(r.get("department") or "")
+        if dept_q and dept_q != "all" and dept_q != "全部":
+            if dept_q != dept and dept_q not in dept and dept not in dept_q:
+                continue
+        total_q = max(1, int(r.get("total_quota") or 0))
+        booked = max(0, min(total_q, int(r.get("booked_count") or 0)))
+        remaining = max(0, total_q - booked)
+        rate = round((booked / total_q) * 100.0, 1)
+        stats.append(
+            {
+                "department": dept,
+                "time_period": str(r.get("time_period") or "上午"),
+                "slot_count": int(r.get("slot_count") or 0),
+                "total_quota": total_q,
+                "booked_count": booked,
+                "remaining_quota": remaining,
+                "registration_rate": rate,
+            }
+        )
+    return stats
+
+
+def list_his_doctors_db(
+    *,
+    doctor_name: str | None = None,
+    department: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    doc_q = (doctor_name or "").strip()
+    dept_q = (department or "").strip()
+    status_q = (status or "").strip()
+
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT doctor_id, name, title, department, specialty, schedule,
+                       duty_status, consultation_room, accepts_mdt, updated_at
+                FROM his_doctor_schedules
+                ORDER BY doctor_id ASC
+                """
+            ).fetchall()
+        records = [
+            {
+                "doctor_id": r["doctor_id"],
+                "name": r["name"],
+                "title": r["title"],
+                "department": r["department"],
+                "specialty": r.get("specialty") or "",
+                "schedule": r["schedule"],
+                "duty_status": r.get("duty_status") or "scheduled",
+                "consultation_room": r.get("consultation_room") or "",
+                "accepts_mdt": bool(r.get("accepts_mdt")),
+                "updated_at": _iso_str(r.get("updated_at")) or _now_iso(),
+            }
+            for r in (rows or [])
+        ]
+    except Exception as e:
+        logger.warning("list_his_doctors_db failed: %s", e)
+        return []
+
+    filtered: list[dict[str, Any]] = []
+    for r in records:
+        if doc_q and doc_q not in r["name"]:
+            continue
+        if (
+            dept_q
+            and dept_q != "全部"
+            and dept_q not in r["department"]
+            and r["department"] not in dept_q
+        ):
+            continue
+        if status_q and status_q != "all" and r["duty_status"] != status_q:
+            continue
+        filtered.append(r)
+
+    priority = {"on_duty": 0, "consulting": 1, "scheduled": 2}
+    filtered.sort(key=lambda r: (priority.get(r["duty_status"], 9), r["doctor_id"]))
+    return filtered
+
+
+def update_his_doctor_status_db(
+    doctor_id: str,
+    *,
+    duty_status: str,
+    consultation_room: str | None = None,
+) -> dict[str, Any] | None:
+    clean_room = (consultation_room or "").strip() or None
+    now_iso = _now_iso()
+    pool = get_pool()
+    if pool is None:
+        return None
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE his_doctor_schedules
+                SET duty_status = %s,
+                    consultation_room = COALESCE(%s, consultation_room),
+                    updated_at = NOW()
+                WHERE doctor_id = %s
+                RETURNING doctor_id, name, title, department, specialty, schedule,
+                          duty_status, consultation_room, accepts_mdt, updated_at
+                """,
+                (duty_status, clean_room, doctor_id),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "doctor_id": row["doctor_id"],
+            "name": row["name"],
+            "title": row["title"],
+            "department": row["department"],
+            "specialty": row.get("specialty") or "",
+            "schedule": row["schedule"],
+            "duty_status": row.get("duty_status") or "scheduled",
+            "consultation_room": row.get("consultation_room") or "",
+            "accepts_mdt": bool(row.get("accepts_mdt")),
+            "updated_at": _iso_str(row.get("updated_at")) or now_iso,
+        }
+    except Exception as e:
+        logger.warning("update_his_doctor_status_db failed: %s", e)
+        return None
+
+
+def list_his_drug_interactions_db() -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT interaction_id, drug_a, drug_b, severity, description, updated_at
+                FROM his_drug_interactions
+                ORDER BY interaction_id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in (rows or [])]
+    except Exception as e:
+        logger.warning("list_his_drug_interactions_db failed: %s", e)
+        return []
+
+
+def find_his_drug_interaction_db(drug_a: str, drug_b: str) -> dict[str, Any] | None:
+    a, b = drug_a.strip(), drug_b.strip()
+    for row in list_his_drug_interactions_db():
+        d1, d2 = str(row["drug_a"]), str(row["drug_b"])
+        if (d1 in a and d2 in b) or (d2 in a and d1 in b):
+            return row
+    return None
+
+
+def list_his_known_drugs_db() -> list[str]:
+    drugs: list[str] = []
+    seen: set[str] = set()
+    for row in list_his_drug_interactions_db():
+        for key in ("drug_a", "drug_b"):
+            name = str(row.get(key) or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                drugs.append(name)
+    return drugs
+
+
+def list_his_insurance_policies_db() -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT policy_id, insurance_type, reimbursement_ratio, summary, updated_at
+                FROM his_insurance_policies
+                ORDER BY policy_id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in (rows or [])]
+    except Exception as e:
+        logger.warning("list_his_insurance_policies_db failed: %s", e)
+        return []
+
+
+def get_his_insurance_policy_db(insurance_type: str) -> dict[str, Any] | None:
+    target = insurance_type.strip()
+    for row in list_his_insurance_policies_db():
+        if row.get("insurance_type") == target:
+            return row
+    return None
+
+
+def get_his_appointment_by_key_db(idempotency_key: str) -> dict[str, Any] | None:
+    pool = get_pool()
+    if pool is None:
+        return None
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT idempotency_key, reservation_id, patient_id, department,
+                       slot_time, status, source, reserved_at
+                FROM his_appointments
+                WHERE idempotency_key = %s
+                """,
+                (idempotency_key,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "reservation_id": row["reservation_id"],
+            "patient_id": row["patient_id"],
+            "department": row["department"],
+            "slot": row["slot_time"],
+            "status": row["status"],
+            "idempotency_key": row["idempotency_key"],
+            "reserved_at": _iso_str(row.get("reserved_at")) or "",
+            "source": row.get("source") or "his_db",
+        }
+    except Exception as e:
+        logger.warning("get_his_appointment_by_key_db failed: %s", e)
+        return None
+
+
+def save_his_appointment_db(record: dict[str, Any]) -> bool:
+    pool = get_pool()
+    if pool is None:
+        return False
+    try:
+        with pool.connection() as conn:
+            inserted = conn.execute(
+                """
+                INSERT INTO his_appointments (
+                    idempotency_key, reservation_id, patient_id, department,
+                    slot_time, status, source, reserved_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()))
+                ON CONFLICT (idempotency_key) DO NOTHING
+                RETURNING idempotency_key
+                """,
+                (
+                    record["idempotency_key"],
+                    record["reservation_id"],
+                    record["patient_id"],
+                    record["department"],
+                    record["slot"],
+                    record.get("status") or "reserved",
+                    record.get("source") or "his_db",
+                    record.get("reserved_at"),
+                ),
+            ).fetchone()
+            if inserted:
+                conn.execute(
+                    """
+                    UPDATE his_department_slots
+                    SET booked_count = LEAST(total_quota, booked_count + 1),
+                        is_available = (booked_count + 1 < total_quota),
+                        updated_at = NOW()
+                    WHERE department = %s AND slot_time = %s
+                    """,
+                    (record["department"], record["slot"]),
+                )
+        return True
+    except Exception as e:
+        logger.warning("save_his_appointment_db failed: %s", e)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Eval Cases & Medical Docs (PostgreSQL)
+# ---------------------------------------------------------------------------
+
+
+def list_eval_cases_db() -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT case_id, input, expect_agents, expect_tools, expect_risk,
+                       expect_blocked, expect_hitl, tags
+                FROM eval_cases
+                ORDER BY sort_order ASC, case_id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "id": r["case_id"],
+                "input": r["input"],
+                "expect_agents": list(r.get("expect_agents") or []),
+                "expect_tools": list(r.get("expect_tools") or []),
+                "expect_risk": r.get("expect_risk"),
+                "expect_blocked": bool(r.get("expect_blocked")),
+                "expect_hitl": r.get("expect_hitl"),
+                "tags": list(r.get("tags") or []),
+            }
+            for r in (rows or [])
+        ]
+    except Exception as e:
+        logger.warning("list_eval_cases_db failed: %s", e)
+        return []
+
+
+def list_medical_docs_db() -> list[dict[str, Any]]:
+    pool = get_pool()
+    if pool is None:
+        return []
+    try:
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, content, category, keywords, source, version
+                FROM medical_docs
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "content": r["content"],
+                "category": r.get("category") or "general",
+                "keywords": list(r.get("keywords") or []),
+                "source": r.get("source") or "院内临床知识库",
+                "version": r.get("version") or "2026.1",
+            }
+            for r in (rows or [])
+        ]
+    except Exception as e:
+        logger.warning("list_medical_docs_db failed: %s", e)
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Patient Records (PostgreSQL)
+# ---------------------------------------------------------------------------
 
 
 def list_patient_records_db(limit: int = 100) -> list[dict[str, Any]]:
@@ -629,32 +1125,22 @@ def list_patient_records_db(limit: int = 100) -> list[dict[str, Any]]:
                 """,
                 (limit,),
             ).fetchall()
-        results: list[dict[str, Any]] = []
-        for r in rows or []:
-            results.append(
-                {
-                    "patient_id": r["patient_id"],
-                    "mrn": r["mrn"],
-                    "name": r["name"],
-                    "gender": r.get("gender") or "未知",
-                    "age": int(r.get("age") or 0),
-                    "medical_history": list(r.get("medical_history") or []),
-                    "allergies": list(r.get("allergies") or []),
-                    "visits": list(r.get("visits") or []),
-                    "notes": r.get("notes"),
-                    "created_at": (
-                        r["created_at"].isoformat()
-                        if hasattr(r.get("created_at"), "isoformat")
-                        else str(r.get("created_at") or "")
-                    ),
-                    "updated_at": (
-                        r["updated_at"].isoformat()
-                        if hasattr(r.get("updated_at"), "isoformat")
-                        else str(r.get("updated_at") or "")
-                    ),
-                }
-            )
-        return results
+        return [
+            {
+                "patient_id": r["patient_id"],
+                "mrn": r["mrn"],
+                "name": r["name"],
+                "gender": r.get("gender") or "未知",
+                "age": int(r.get("age") or 0),
+                "medical_history": list(r.get("medical_history") or []),
+                "allergies": list(r.get("allergies") or []),
+                "visits": list(r.get("visits") or []),
+                "notes": r.get("notes"),
+                "created_at": _iso_str(r.get("created_at")) or "",
+                "updated_at": _iso_str(r.get("updated_at")) or "",
+            }
+            for r in (rows or [])
+        ]
     except Exception as e:
         logger.warning("list_patient_records_db failed: %s", e)
         return []
@@ -702,10 +1188,9 @@ def upsert_patient_record_db(record: dict[str, Any]) -> bool:
         return False
 
 
-def _iso_str(val: Any) -> str | None:
-    if val is None:
-        return None
-    return val.isoformat() if hasattr(val, "isoformat") else str(val)
+# ---------------------------------------------------------------------------
+# MDT Consultation Invitations (PostgreSQL)
+# ---------------------------------------------------------------------------
 
 
 def list_mdt_invitations_db(limit: int = 50) -> list[dict[str, Any]]:
@@ -727,34 +1212,32 @@ def list_mdt_invitations_db(limit: int = 50) -> list[dict[str, Any]]:
                 """,
                 (limit,),
             ).fetchall()
-        results: list[dict[str, Any]] = []
-        for r in rows or []:
-            results.append(
-                {
-                    "invite_id": r["invite_id"],
-                    "doctor_id": r["doctor_id"],
-                    "doctor_name": r["doctor_name"],
-                    "doctor_title": r.get("doctor_title") or "",
-                    "department": r["department"],
-                    "consultation_room": r.get("consultation_room") or "",
-                    "patient_id": r.get("patient_id"),
-                    "patient_summary": r["patient_summary"],
-                    "reason": r["reason"],
-                    "urgency": r.get("urgency") or "urgent",
-                    "status": r.get("status") or "pending",
-                    "invited_by": r.get("invited_by") or "工作台分诊台",
-                    "responded_at": _iso_str(r.get("responded_at")),
-                    "completed_at": _iso_str(r.get("completed_at")),
-                    "response_seconds": r.get("response_seconds"),
-                    "consultation_minutes": r.get("consultation_minutes") or "",
-                    "minutes_author": r.get("minutes_author"),
-                    "minutes_updated_at": _iso_str(r.get("minutes_updated_at")),
-                    "timeline": list(r.get("timeline") or []),
-                    "created_at": _iso_str(r.get("created_at")) or "",
-                    "updated_at": _iso_str(r.get("updated_at")) or "",
-                }
-            )
-        return results
+        return [
+            {
+                "invite_id": r["invite_id"],
+                "doctor_id": r["doctor_id"],
+                "doctor_name": r["doctor_name"],
+                "doctor_title": r.get("doctor_title") or "",
+                "department": r["department"],
+                "consultation_room": r.get("consultation_room") or "",
+                "patient_id": r.get("patient_id"),
+                "patient_summary": r["patient_summary"],
+                "reason": r["reason"],
+                "urgency": r.get("urgency") or "urgent",
+                "status": r.get("status") or "pending",
+                "invited_by": r.get("invited_by") or "工作台分诊台",
+                "responded_at": _iso_str(r.get("responded_at")),
+                "completed_at": _iso_str(r.get("completed_at")),
+                "response_seconds": r.get("response_seconds"),
+                "consultation_minutes": r.get("consultation_minutes") or "",
+                "minutes_author": r.get("minutes_author"),
+                "minutes_updated_at": _iso_str(r.get("minutes_updated_at")),
+                "timeline": list(r.get("timeline") or []),
+                "created_at": _iso_str(r.get("created_at")) or "",
+                "updated_at": _iso_str(r.get("updated_at")) or "",
+            }
+            for r in (rows or [])
+        ]
     except Exception as e:
         logger.warning("list_mdt_invitations_db failed: %s", e)
         return []
@@ -816,4 +1299,3 @@ def upsert_mdt_invitation_db(record: dict[str, Any]) -> bool:
     except Exception as e:
         logger.warning("upsert_mdt_invitation_db failed: %s", e)
         return False
-

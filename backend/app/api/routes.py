@@ -43,6 +43,7 @@ from app.models.schemas import (
     ChatResponse,
     ChatSessionSummary,
     ChatSessionsResponse,
+    DepartmentSlotLoadStat,
     DoctorAuthRequest,
     DoctorDutyRecord,
     DoctorDutyUpdateRequest,
@@ -99,6 +100,7 @@ def _persist_chat_outcome(
         title=safe_message[:22],
         patient_id=req.patient_id,
         last_risk=str(result.get("risk_level", "low")),
+        handoff_summary=result.get("handoff_summary") or {},
     )
 
     add_trace(
@@ -572,9 +574,11 @@ async def get_doctor_schedule_board(
     all_rows = his.get_duty_board()
     departments = list(dict.fromkeys(r["department"] for r in all_rows))
     filtered = his.get_duty_board(department=department, status=status)
+    slot_stats = his.get_slot_load_stats(department=department)
     return DoctorScheduleBoardResponse(
         doctors=[DoctorDutyRecord(**r) for r in filtered],
         departments=departments,
+        slot_load_stats=[DepartmentSlotLoadStat(**s) for s in slot_stats],
         refreshed_at=datetime.now(timezone.utc).isoformat(),
     )
 

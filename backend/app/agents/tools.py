@@ -160,10 +160,16 @@ def book_appointment_slot(
 
 @tool(args_schema=CheckInsuranceCoverageInput)
 def check_insurance_coverage(service: str, insurance_type: str = "职工医保") -> str:
-    """查询某项服务在指定医保类型下的大致报销情况。"""
+    """查询某项服务在指定医保类型下的大致报销情况（结合 PostgreSQL 医保政策表与知识库）。"""
+    policy = get_his_client().get_insurance_policy(insurance_type)
     store = get_knowledge_store()
     ctx = store.as_context(f"{insurance_type} {service} 报销")
-    return f"保险政策参考：\n{ctx}\n\n具体以当地定点医院结算为准。"
+    policy_line = (
+        f"医保政策库记录（{policy['insurance_type']} · 报销参考 {policy['reimbursement_ratio']}）：{policy['summary']}\n\n"
+        if policy
+        else ""
+    )
+    return f"保险政策参考：\n{policy_line}{ctx}\n\n具体以当地定点医院结算为准。"
 
 
 @tool(args_schema=MedicalKnowledgeSearchInput)

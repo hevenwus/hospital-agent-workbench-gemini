@@ -20,7 +20,6 @@ from app.db import claim_staff_credential, get_staff_credential
 # Ephemeral in-memory fallback signing key when AUTH_JWT_SECRET is not set in env
 _EPHEMERAL_SIGNING_SECRET = secrets.token_urlsafe(32)
 _CREDENTIAL_LOCK = threading.Lock()
-_MEMORY_CREDENTIALS: dict[str, dict[str, str]] = {}
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _TOKEN_TTL_SECONDS = 8 * 3600
@@ -168,8 +167,7 @@ def get_auth_status() -> dict[str, bool]:
     settings = get_settings()
     env_configured = bool((settings.doctor_passcode or "").strip())
     db_cred = get_staff_credential("doctor")
-    mem_cred = _MEMORY_CREDENTIALS.get("doctor")
-    claimed = bool(db_cred or mem_cred)
+    claimed = bool(db_cred)
     return {
         "doctor_passcode_configured": env_configured,
         "doctor_claimed": claimed,
@@ -193,29 +191,17 @@ def claim_doctor_passcode(doctor_id: str, passcode: str) -> AuthPrincipal:
 
     hashed = hash_passcode(passcode)
     with _CREDENTIAL_LOCK:
-        if get_staff_credential("doctor") or "doctor" in _MEMORY_CREDENTIALS:
+        if get_staff_credential("doctor"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="医生审方口令已被认领设置，请使用既有口令登录。",
             )
-        if settings.postgres_ready:
-            ok = claim_staff_credential("doctor", hashed, clean_id)
-            if not ok:
-                # Re-check whether already claimed in DB
-                if get_staff_credential("doctor"):
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="医生审方口令已被认领设置，请使用既有口令登录。",
-                    )
-                _MEMORY_CREDENTIALS["doctor"] = {
-                    "passcode_hash": hashed,
-                    "claimed_by": clean_id,
-                }
-        else:
-            _MEMORY_CREDENTIALS["doctor"] = {
-                "passcode_hash": hashed,
-                "claimed_by": clean_id,
-            }
+        ok = claim_staff_credential("doctor", hashed, clean_id)
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="医生审方口令已被认领设置，请使用既有口令登录。",
+            )
 
     return AuthPrincipal(sub=clean_id, role="doctor", exp=int(time.time()) + _TOKEN_TTL_SECONDS)
 
@@ -235,7 +221,7 @@ def authenticate_doctor(doctor_id: str, passcode: str) -> AuthPrincipal:
             )
         return AuthPrincipal(sub=clean_id, role="doctor", exp=int(time.time()) + _TOKEN_TTL_SECONDS)
 
-    cred = get_staff_credential("doctor") or _MEMORY_CREDENTIALS.get("doctor")
+    cred = get_staff_credential("doctor")
     if not cred:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

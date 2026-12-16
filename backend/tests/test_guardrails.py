@@ -126,19 +126,16 @@ def test_his_book_appointment_idempotent_and_layer2_blocked():
 def test_auth_rbac_isolation_and_doctor_claim(monkeypatch):
     import pytest
     from fastapi import HTTPException
+    from conftest import reset_test_db_state
 
-    import app.auth as auth
+    from app.config import get_settings
 
-    # Hermetic: never touch the real staff_credentials table, and never let a
-    # DOCTOR_PASSCODE from the environment short-circuit the claim flow.
-    class _StubSettings:
-        doctor_passcode = ""
-        postgres_ready = False
-        auth_jwt_secret = "test-secret-for-hermetic-auth-tests"
-
-    monkeypatch.setattr(auth, "get_settings", lambda: _StubSettings())
-    monkeypatch.setattr(auth, "get_staff_credential", lambda role="doctor": None)
-    auth._MEMORY_CREDENTIALS.clear()
+    # Hermetic: isolate credential store and avoid DOCTOR_PASSCODE short-circuit
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("DOCTOR_PASSCODE", "")
+    monkeypatch.setenv("AUTH_JWT_SECRET", "test-secret-for-hermetic-auth-tests")
+    get_settings.cache_clear()
+    reset_test_db_state()
 
     from app.auth import (
         authenticate_doctor,
@@ -251,16 +248,13 @@ def test_observability_metrics():
 
 def test_hitl_pending_redacts_pii(monkeypatch):
     from app import hitl_store
+    from app.config import get_settings
     from app.models.schemas import ToolCallInfo
+    from conftest import reset_test_db_state
 
-    monkeypatch.setattr(hitl_store, "_memory", {})
-    # Force memory fallback by making db_conn unavailable
-    import app.db as db_mod
-
-    def _no_db():
-        raise RuntimeError("offline")
-
-    monkeypatch.setattr(db_mod, "db_conn", _no_db)
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+    reset_test_db_state()
 
     tok = "hitl-pii-test-1"
     hitl_store.save_pending(

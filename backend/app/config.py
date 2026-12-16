@@ -1,9 +1,32 @@
 """Settings via pydantic-settings. Supports DeepSeek, LangSmith, and PostgreSQL + pgvector."""
 from functools import lru_cache
+import os
 from typing import Any, Literal
+from urllib.parse import quote_plus
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _normalize_postgres_url(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    url = raw.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def _assemble_pg_env_url() -> str | None:
+    host = (os.getenv("PGHOST") or "").strip()
+    database = (os.getenv("PGDATABASE") or "").strip()
+    if not host or not database:
+        return None
+    user = quote_plus((os.getenv("PGUSER") or "postgres").strip())
+    password = quote_plus((os.getenv("PGPASSWORD") or "").strip())
+    port = (os.getenv("PGPORT") or "5432").strip() or "5432"
+    auth = f"{user}:{password}" if password else user
+    return f"postgresql://{auth}@{host}:{port}/{quote_plus(database)}"
 
 
 class Settings(BaseSettings):
@@ -23,6 +46,16 @@ class Settings(BaseSettings):
                 if not (isinstance(v, str) and v.strip() == "")
             }
         return data
+
+    @model_validator(mode="after")
+    def _resolve_postgres_dsn(self) -> "Settings":
+        resolved = (
+            _normalize_postgres_url(self.database_url)
+            or _normalize_postgres_url(os.getenv("POSTGRES_URL"))
+            or _assemble_pg_env_url()
+        )
+        object.__setattr__(self, "database_url", resolved)
+        return self
 
     deepseek_api_key: str = Field("", alias="DEEPSEEK_API_KEY")
     deepseek_base_url: str = Field("https://api.deepseek.com", alias="DEEPSEEK_BASE_URL")

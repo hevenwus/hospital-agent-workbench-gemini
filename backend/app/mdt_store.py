@@ -1,7 +1,6 @@
-"""Hospital MDT (Multi-Disciplinary Team) consultation invitation store."""
+"""Hospital MDT (Multi-Disciplinary Team) consultation invitation store (DB-backed)."""
 from __future__ import annotations
 
-import threading
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -12,19 +11,9 @@ from app.agents.pii import redact_pii
 from app.db import list_mdt_invitations_db, upsert_mdt_invitation_db
 from app.models.schemas import MdtInviteRequest, MdtInviteStatus
 
-_LOCK = threading.Lock()
-_MEMORY_INVITES: dict[str, dict[str, Any]] = {}
-
 
 def _all_invitations() -> list[dict[str, Any]]:
-    db_rows = list_mdt_invitations_db(100)
-    with _LOCK:
-        merged: dict[str, dict[str, Any]] = {
-            k: deepcopy(v) for k, v in _MEMORY_INVITES.items()
-        }
-        for row in db_rows:
-            merged[row["invite_id"]] = row
-        items = list(merged.values())
+    items = list_mdt_invitations_db(100)
     items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return items
 
@@ -118,8 +107,6 @@ def send_mdt_invitation(
         "created_at": now_iso,
         "updated_at": now_iso,
     }
-    with _LOCK:
-        _MEMORY_INVITES[invite["invite_id"]] = deepcopy(invite)
     upsert_mdt_invitation_db(invite)
     return invite
 
@@ -172,8 +159,6 @@ def update_invitation_status(
     )
     updated["timeline"] = timeline
 
-    with _LOCK:
-        _MEMORY_INVITES[invite_id] = deepcopy(updated)
     upsert_mdt_invitation_db(updated)
     return updated
 
@@ -230,7 +215,5 @@ def save_consultation_minutes(
     )
     updated["timeline"] = timeline
 
-    with _LOCK:
-        _MEMORY_INVITES[invite_id] = deepcopy(updated)
     upsert_mdt_invitation_db(updated)
     return updated

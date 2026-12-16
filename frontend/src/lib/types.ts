@@ -294,9 +294,20 @@ export interface DoctorDutyRecord {
   updated_at: string;
 }
 
+export interface DepartmentSlotLoadStat {
+  department: string;
+  time_period: string;
+  slot_count: number;
+  total_quota: number;
+  booked_count: number;
+  remaining_quota: number;
+  registration_rate: number;
+}
+
 export interface DoctorScheduleBoardResponse {
   doctors: DoctorDutyRecord[];
   departments: string[];
+  slot_load_stats?: DepartmentSlotLoadStat[];
   refreshed_at: string;
 }
 

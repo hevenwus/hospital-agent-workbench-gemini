@@ -1,7 +1,6 @@
-"""Patient electronic medical record store (PostgreSQL + seeded in-memory fallback)."""
+"""Patient electronic medical record store (DB-backed via PostgreSQL)."""
 from __future__ import annotations
 
-import threading
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -15,93 +14,6 @@ from app.models.schemas import (
     PatientVisitCreate,
 )
 
-_LOCK = threading.Lock()
-
-_SEEDED_PATIENTS: list[dict[str, Any]] = [
-    {
-        "patient_id": "PAT-202601",
-        "mrn": "MRN-20260101",
-        "name": "陈建国",
-        "gender": "男",
-        "age": 61,
-        "medical_history": ["冠心病（支架术后2年）", "2型糖尿病（10年）", "高脂血症"],
-        "allergies": ["青霉素类过敏（皮疹）"],
-        "visits": [
-            {
-                "visit_id": "VIS-1001",
-                "visit_date": "2026-11-28",
-                "department": "心内科",
-                "doctor_name": "李明",
-                "chief_complaint": "活动后偶发胸闷心悸1周",
-                "diagnosis": "稳定性冠心病",
-                "treatment_plan": "阿司匹林 100mg qd + 瑞舒伐他汀；拟评估冠脉造影复查（造影前需暂停二甲双胍）。",
-            },
-            {
-                "visit_id": "VIS-1002",
-                "visit_date": "2026-10-14",
-                "department": "普通内科",
-                "doctor_name": "王华",
-                "chief_complaint": "空腹血糖波动，复查糖化血红蛋白",
-                "diagnosis": "2型糖尿病血糖控制欠佳",
-                "treatment_plan": "二甲双胍缓释片 0.5g bid，监测肾功能 eGFR。",
-            },
-        ],
-        "notes": "长期服用阿司匹林及二甲双胍，造影或影像增强检查前注意双胍暂停窗口。",
-        "created_at": "2026-10-14T08:30:00+00:00",
-        "updated_at": "2026-11-28T10:15:00+00:00",
-    },
-    {
-        "patient_id": "PAT-202602",
-        "mrn": "MRN-20260102",
-        "name": "李敏",
-        "gender": "女",
-        "age": 44,
-        "medical_history": ["支气管哮喘", "胃食管反流病"],
-        "allergies": ["阿司匹林不耐受（诱发哮喘）", "磺胺类过敏"],
-        "visits": [
-            {
-                "visit_id": "VIS-2001",
-                "visit_date": "2026-12-03",
-                "department": "消化内科",
-                "doctor_name": "陈静",
-                "chief_complaint": "餐后反酸烧心伴上腹隐痛2周",
-                "diagnosis": "反流性食管炎",
-                "treatment_plan": "质子泵抑制剂规律抑酸4周，避免非甾体抗炎药（NSAIDs）。",
-            }
-        ],
-        "notes": "NSAIDs 类镇痛药禁用，需注意呼吸道与消化道症状交叉。",
-        "created_at": "2026-11-10T09:00:00+00:00",
-        "updated_at": "2026-12-03T14:20:00+00:00",
-    },
-    {
-        "patient_id": "PAT-202603",
-        "mrn": "MRN-20260103",
-        "name": "王芳",
-        "gender": "女",
-        "age": 56,
-        "medical_history": ["高血压3级", "偏头痛", "慢性肾病2期"],
-        "allergies": ["含碘造影剂轻度过敏（荨麻疹）"],
-        "visits": [
-            {
-                "visit_id": "VIS-3001",
-                "visit_date": "2026-12-06",
-                "department": "神经内科",
-                "doctor_name": "张敏",
-                "chief_complaint": "反复搏动性头痛伴轻度眩晕3天",
-                "diagnosis": "偏头痛急性发作期 / 高血压相关性头痛",
-                "treatment_plan": "完善血压监测及头颅平扫 MRI（避免含碘造影剂），必要时申请神经-心内 MDT 评估。",
-            }
-        ],
-        "notes": "需优先选择非碘造影检查，慎用肾毒性药物。",
-        "created_at": "2026-12-01T11:00:00+00:00",
-        "updated_at": "2026-12-06T16:10:00+00:00",
-    },
-]
-
-_MEMORY_PATIENTS: dict[str, dict[str, Any]] = {
-    row["patient_id"]: deepcopy(row) for row in _SEEDED_PATIENTS
-}
-
 
 def _clean_tags(items: list[str] | None) -> list[str]:
     out: list[str] = []
@@ -114,23 +26,8 @@ def _clean_tags(items: list[str] | None) -> list[str]:
     return out
 
 
-def _ensure_seeded_in_db() -> list[dict[str, Any]]:
-    rows = list_patient_records_db(200)
-    if rows:
-        return rows
-    # Merge/seed local records if DB is unavailable or empty
-    return []
-
-
 def _get_all_records() -> list[dict[str, Any]]:
-    db_rows = _ensure_seeded_in_db()
-    with _LOCK:
-        merged: dict[str, dict[str, Any]] = {
-            k: deepcopy(v) for k, v in _MEMORY_PATIENTS.items()
-        }
-        for row in db_rows:
-            merged[row["patient_id"]] = row
-        records = list(merged.values())
+    records = list_patient_records_db(200)
     records.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
     return records
 
@@ -176,7 +73,6 @@ def create_patient(payload: PatientRecordCreate) -> dict[str, Any]:
     patient_id = f"PAT-{uuid.uuid4().hex[:6].upper()}"
     mrn = (payload.mrn or "").strip() or f"MRN-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
 
-    # Ensure unique MRN across existing records
     existing = _get_all_records()
     if any(r["mrn"].lower() == mrn.lower() for r in existing):
         raise ValueError(f"病历号 {mrn} 已存在")
@@ -213,8 +109,6 @@ def create_patient(payload: PatientRecordCreate) -> dict[str, Any]:
         "updated_at": now_iso,
     }
 
-    with _LOCK:
-        _MEMORY_PATIENTS[patient_id] = deepcopy(record)
     upsert_patient_record_db(record)
     return record
 
@@ -242,8 +136,6 @@ def update_patient(patient_id: str, payload: PatientRecordUpdate) -> dict[str, A
         )
     updated["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    with _LOCK:
-        _MEMORY_PATIENTS[updated["patient_id"]] = deepcopy(updated)
     upsert_patient_record_db(updated)
     return updated
 
@@ -266,8 +158,6 @@ def add_patient_visit(patient_id: str, payload: PatientVisitCreate) -> dict[str,
     updated["visits"] = [visit, *list(updated.get("visits") or [])]
     updated["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    with _LOCK:
-        _MEMORY_PATIENTS[updated["patient_id"]] = deepcopy(updated)
     upsert_patient_record_db(updated)
     return updated
 

@@ -139,7 +139,7 @@ def _infer_department_from_context(
     """Resolve department prioritizing Triage Agent handoff, then message, then conversation history."""
     if handoff and handoff.get("recommended_department"):
         return str(handoff["recommended_department"]), True
-    departments = ["神经内科", "心内科", "消化内科", "普通内科", "急诊"]
+    departments = get_his_client().list_known_departments() or ["神经内科"]
     for d in departments:
         if d in message:
             return d, False
@@ -148,7 +148,7 @@ def _infer_department_from_context(
         for d in departments:
             if d in content:
                 return d, False
-    return "神经内科", False
+    return departments[0], False
 
 
 def _infer_triage_department(message: str) -> tuple[str, str, str]:
@@ -185,7 +185,11 @@ def _classify_by_rules(message: str, messages: list[BaseMessage]) -> list[str]:
         message,
     ):
         matched.add("triage")
-    if re.search(r"想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|张敏|周磊|李明|王华|陈静|刘洋|这个科|那个科|挂个号", message):
+    known_doctors = get_his_client().list_known_doctor_names()
+    if (
+        re.search(r"想挂|挂.{0,6}科|预约|挂号|号源|有没有号|几点|门诊|排班|出诊|坐诊|这个科|那个科|挂个号", message)
+        or any(doc in message for doc in known_doctors)
+    ):
         matched.add("appointment")
     if re.search(r"医保|保险|报销|报多少|结算|自费|统筹", message):
         matched.add("insurance")
@@ -230,7 +234,7 @@ def _run_worker_locally(
     handoff = handoff or {}
 
     if agent == "drug":
-        known = ["阿司匹林", "华法林", "布洛芬", "二甲双胍", "造影剂", "头孢", "酒精"]
+        known = get_his_client().list_known_drugs()
         found = [d for d in known if d in message]
         if len(found) >= 2:
             tc = execute_tool_with_audit(
@@ -292,7 +296,8 @@ def _run_worker_locally(
     if agent == "appointment":
         dept, from_triage = _infer_department_from_context(message, messages, handoff)
         urgency = str(handoff.get("triage_urgency") or "routine")
-        doc_name = next((n for n in ["张敏", "周磊", "李明", "王华", "陈静", "刘洋"] if n in message), None)
+        known_doctors = get_his_client().list_known_doctor_names()
+        doc_name = next((n for n in known_doctors if n in message), None)
         if re.search(r"出诊|排班|坐诊", message) or doc_name:
             tc_sched = execute_tool_with_audit(
                 "get_doctor_schedule",
@@ -332,7 +337,7 @@ def _run_worker_locally(
             reply += f"\n\n【结合医生修订要求】{doctor_note}"
         return reply, tool_logs, handoff_delta
 
-    ins_type = "居民医保" if "居民医保" in message else "职工医保"
+    ins_type = "居民医保" if "居民医保" in message else ("自费" if "自费" in message else "职工医保")
     triaged_dept = handoff.get("recommended_department") or handoff.get("appointment_department")
     query_text = f"{triaged_dept} {message}" if triaged_dept else message
     tc_ins = execute_tool_with_audit(
@@ -341,20 +346,18 @@ def _run_worker_locally(
         risk_level,
     )
     tool_logs.append(tc_ins.model_dump())
-    ratio = (
-        "城乡居民医保普通门诊报销比例通常为 50%–70%"
-        if ins_type == "居民医保"
-        else "职工医保普通门诊统筹报销比例通常为 70%–90%"
+    policy = get_his_client().get_insurance_policy(ins_type)
+    ratio_line = (
+        f"{policy['summary']}\n\n"
+        if policy and policy.get("summary")
+        else ""
     )
     dept_note = f"（已协同关联分诊/挂号科室：{triaged_dept}）\n" if triaged_dept else ""
     handoff_delta = {
         "insurance_type": ins_type,
         "insurance_department": triaged_dept,
     }
-    reply = (
-        f"{ins_type}门诊报销参考说明：\n{dept_note}"
-        f"在定点医疗机构就诊，{ratio}（不同级别医院及起付线略有差异）。\n\n{tc_ins.result}"
-    )
+    reply = f"{ins_type}门诊报销参考说明：\n{dept_note}{ratio_line}{tc_ins.result}"
     if doctor_note:
         reply += f"\n\n【结合医生修订要求】{doctor_note}"
     return reply, tool_logs, handoff_delta
@@ -381,7 +384,7 @@ def _extract_handoff_from_llm(
             delta["recommended_doctor_status"] = matched_doc["duty_label"]
         return delta
     if agent_name == "drug":
-        known = ["阿司匹林", "华法林", "布洛芬", "二甲双胍", "造影剂", "头孢", "酒精"]
+        known = get_his_client().list_known_drugs()
         found = [d for d in known if d in message or d in content]
         return {
             "checked_drugs": found,

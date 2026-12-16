@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  BarChart3,
   BellRing,
   CalendarClock,
   CheckCircle2,
@@ -19,6 +20,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  LabelList,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
   getDoctorSchedules,
   listMdtInvitations,
   saveMdtMinutes,
@@ -27,6 +40,7 @@ import {
   updateMdtInvitationStatus,
 } from "@/lib/api";
 import type {
+  DepartmentSlotLoadStat,
   DoctorDutyRecord,
   DoctorScheduleBoardResponse,
   DutyStatus,
@@ -109,6 +123,436 @@ function formatDurationSec(seconds?: number | null) {
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${min}分${rem}秒` : `${min}分钟`;
+}
+
+const PERIOD_COLORS: Record<string, string> = {
+  上午: "#0284c7",
+  下午: "#0d9488",
+  "24小时": "#d97706",
+};
+
+function loadBarColor(rate: number): string {
+  if (rate >= 85) return "#dc2626";
+  if (rate >= 70) return "#d97706";
+  return "#0284c7";
+}
+
+interface SlotTooltipEntry {
+  dataKey?: string;
+  name?: string;
+  value?: number | string;
+  color?: string;
+  payload?: Record<string, unknown>;
+}
+
+function SlotLoadTooltip({
+  active,
+  payload,
+  label,
+}: {
+  active?: boolean;
+  payload?: SlotTooltipEntry[];
+  label?: string;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const row = payload[0]?.payload || {};
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white/95 px-3 py-2 text-[11px] shadow-md backdrop-blur-sm">
+      <div className="mb-1.5 font-semibold text-slate-900">{label}</div>
+      <div className="space-y-1 tabular-nums">
+        {payload.map((entry, idx) => {
+          const periodKey = String(entry.dataKey || entry.name || "");
+          const booked = row[`${periodKey}_booked`] ?? row.booked_count;
+          const total = row[`${periodKey}_total`] ?? row.total_quota;
+          const remaining = row[`${periodKey}_remaining`] ?? row.remaining_quota;
+          return (
+            <div key={`${periodKey}-${idx}`} className="flex items-center justify-between gap-4">
+              <span className="inline-flex items-center gap-1.5 text-slate-600">
+                <span
+                  className="h-2 w-2 rounded-xs"
+                  style={{ backgroundColor: entry.color || "#0284c7" }}
+                />
+                {entry.name}
+              </span>
+              <span className="font-semibold text-slate-900">
+                {entry.value}%
+                {booked != null && total != null && (
+                  <span className="ml-1.5 font-normal text-slate-500">
+                    ({String(booked)}/{String(total)} · 余{String(remaining ?? 0)})
+                  </span>
+                )}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SlotLoadChartSection({
+  stats,
+  selectedDept,
+  onSelectDept,
+  compact,
+}: {
+  stats: DepartmentSlotLoadStat[];
+  selectedDept: string;
+  onSelectDept: (dept: string) => void;
+  compact: boolean;
+}) {
+  const [chartOpen, setChartOpen] = useState(true);
+  const [chartMode, setChartMode] = useState<"by_period" | "overall">("by_period");
+  const [periodFilter, setPeriodFilter] = useState<"all" | "上午" | "下午" | "24小时">("all");
+
+  const availablePeriods = useMemo(() => {
+    const order = ["上午", "下午", "24小时"];
+    const present = new Set(stats.map((s) => s.time_period));
+    return order.filter((p) => present.has(p));
+  }, [stats]);
+
+  const filteredStats = useMemo(() => {
+    if (periodFilter === "all") return stats;
+    return stats.filter((s) => s.time_period === periodFilter);
+  }, [stats, periodFilter]);
+
+  const summary = useMemo(() => {
+    let totalQuota = 0;
+    let totalBooked = 0;
+    let peak: DepartmentSlotLoadStat | null = null;
+    for (const s of filteredStats) {
+      totalQuota += s.total_quota;
+      totalBooked += s.booked_count;
+      if (!peak || s.registration_rate > peak.registration_rate) {
+        peak = s;
+      }
+    }
+    const avgRate = totalQuota > 0 ? Number(((totalBooked / totalQuota) * 100).toFixed(1)) : 0;
+    return {
+      totalQuota,
+      totalBooked,
+      remainingQuota: Math.max(0, totalQuota - totalBooked),
+      avgRate,
+      peak,
+    };
+  }, [filteredStats]);
+
+  const periodChartData = useMemo(() => {
+    const byDept = new Map<string, Record<string, string | number>>();
+    for (const s of filteredStats) {
+      if (!byDept.has(s.department)) {
+        byDept.set(s.department, { department: s.department });
+      }
+      const row = byDept.get(s.department)!;
+      row[s.time_period] = s.registration_rate;
+      row[`${s.time_period}_booked`] = s.booked_count;
+      row[`${s.time_period}_total`] = s.total_quota;
+      row[`${s.time_period}_remaining`] = s.remaining_quota;
+    }
+    return [...byDept.values()];
+  }, [filteredStats]);
+
+  const overallChartData = useMemo(() => {
+    const byDept = new Map<
+      string,
+      { department: string; booked_count: number; total_quota: number }
+    >();
+    for (const s of filteredStats) {
+      const cur = byDept.get(s.department) || {
+        department: s.department,
+        booked_count: 0,
+        total_quota: 0,
+      };
+      cur.booked_count += s.booked_count;
+      cur.total_quota += s.total_quota;
+      byDept.set(s.department, cur);
+    }
+    return [...byDept.values()].map((d) => {
+      const rate = d.total_quota > 0 ? Number(((d.booked_count / d.total_quota) * 100).toFixed(1)) : 0;
+      return {
+        department: d.department,
+        overall_rate: rate,
+        booked_count: d.booked_count,
+        total_quota: d.total_quota,
+        remaining_quota: Math.max(0, d.total_quota - d.booked_count),
+        color: loadBarColor(rate),
+      };
+    });
+  }, [filteredStats]);
+
+  const periodsToRender = useMemo(() => {
+    if (periodFilter === "all") return availablePeriods;
+    return availablePeriods.filter((p) => p === periodFilter);
+  }, [availablePeriods, periodFilter]);
+
+  if (stats.length === 0) return null;
+
+  return (
+    <section
+      aria-label="科室与时段挂号率统计"
+      className={cn(
+        "border-b border-slate-100 bg-white",
+        compact ? "px-4 py-3" : "mb-4 rounded-xl border p-4"
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <BarChart3 className="h-4 w-4 shrink-0 text-hospital-600" />
+          <div>
+            <h3 className="text-xs font-semibold text-slate-900">
+              科室与时段挂号率 · 实时出诊负载
+            </h3>
+            <p className="text-[11px] tabular-nums text-slate-500">
+              平均负载 {summary.avgRate}% · 已挂 {summary.totalBooked}/{summary.totalQuota} 号源
+              {summary.peak &&
+                ` · 峰值 ${summary.peak.department} ${summary.peak.time_period} (${summary.peak.registration_rate}%)`}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setChartOpen((v) => !v)}
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+        >
+          <span>{chartOpen ? "收起图表" : "展开图表"}</span>
+          {chartOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        </button>
+      </div>
+
+      {chartOpen && (
+        <div className="mt-3 space-y-2.5">
+          {/* Controls & Legend */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="挂号率图表维度切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={chartMode === "by_period"}
+                onClick={() => setChartMode("by_period")}
+                className={cn(
+                  "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  chartMode === "by_period"
+                    ? "bg-slate-900 text-white"
+                    : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                )}
+              >
+                分时段对比
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={chartMode === "overall"}
+                onClick={() => setChartMode("overall")}
+                className={cn(
+                  "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  chartMode === "overall"
+                    ? "bg-slate-900 text-white"
+                    : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                )}
+              >
+                科室综合负载
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                value={periodFilter}
+                onChange={(e) =>
+                  setPeriodFilter(e.target.value as "all" | "上午" | "下午" | "24小时")
+                }
+                aria-label="筛选出诊时段"
+                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 outline-none focus:border-hospital-400"
+              >
+                <option value="all">全部时段</option>
+                {availablePeriods.map((p) => (
+                  <option key={p} value={p}>
+                    仅看{p}
+                  </option>
+                ))}
+              </select>
+
+              {selectedDept !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => onSelectDept("all")}
+                  className="text-[11px] font-medium text-hospital-700 hover:underline"
+                >
+                  重置科室筛选
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* KPI Strip */}
+          <div className="grid grid-cols-3 gap-2 border-y border-slate-100 py-2 text-[11px] tabular-nums">
+            <div>
+              <div className="text-[10px] text-slate-400">全口径挂号率</div>
+              <div
+                className={cn(
+                  "mt-0.5 text-sm font-semibold",
+                  summary.avgRate >= 85
+                    ? "text-rose-600"
+                    : summary.avgRate >= 70
+                    ? "text-amber-700"
+                    : "text-hospital-700"
+                )}
+              >
+                {summary.avgRate}%
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">已占 / 剩余号源</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-900">
+                {summary.totalBooked} / 余 {summary.remainingQuota}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">高负载预警</div>
+              <div className="mt-0.5 truncate text-sm font-semibold text-slate-900">
+                {summary.peak
+                  ? `${summary.peak.department} ${summary.peak.registration_rate}%`
+                  : "—"}
+              </div>
+            </div>
+          </div>
+
+          {/* Recharts BarChart */}
+          <div className={compact ? "h-44 w-full min-w-0" : "h-56 w-full min-w-0"}>
+            <ResponsiveContainer width="100%" height="100%">
+              {chartMode === "by_period" ? (
+                <BarChart
+                  data={periodChartData}
+                  margin={{ top: 14, right: 10, left: -16, bottom: 0 }}
+                  onClick={(state) => {
+                    const dept = state?.activeLabel;
+                    if (typeof dept === "string" && dept) {
+                      onSelectDept(selectedDept === dept ? "all" : dept);
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                  <XAxis
+                    dataKey="department"
+                    tick={{ fontSize: 11, fill: "#334155", fontWeight: 500 }}
+                    axisLine={{ stroke: "#cbd5e1" }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    tickFormatter={(v) => `${v}%`}
+                    tick={{ fontSize: 10, fill: "#64748b" }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <ReferenceLine
+                    y={85}
+                    stroke="#dc2626"
+                    strokeDasharray="4 4"
+                    label={{
+                      value: "85% 高负载",
+                      position: "insideTopRight",
+                      fill: "#dc2626",
+                      fontSize: 10,
+                    }}
+                  />
+                  <Tooltip content={<SlotLoadTooltip />} />
+                  {periodsToRender.map((period) => (
+                    <Bar
+                      key={period}
+                      dataKey={period}
+                      name={period}
+                      fill={PERIOD_COLORS[period] || "#0284c7"}
+                      radius={[4, 4, 0, 0]}
+                      maxBarSize={28}
+                      className="cursor-pointer"
+                    />
+                  ))}
+                </BarChart>
+              ) : (
+                <BarChart
+                  data={overallChartData}
+                  margin={{ top: 18, right: 10, left: -16, bottom: 0 }}
+                  onClick={(state) => {
+                    const dept = state?.activeLabel;
+                    if (typeof dept === "string" && dept) {
+                      onSelectDept(selectedDept === dept ? "all" : dept);
+                    }
+                  }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                  <XAxis
+                    dataKey="department"
+                    tick={{ fontSize: 11, fill: "#334155", fontWeight: 500 }}
+                    axisLine={{ stroke: "#cbd5e1" }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    tickFormatter={(v) => `${v}%`}
+                    tick={{ fontSize: 10, fill: "#64748b" }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <ReferenceLine y={85} stroke="#dc2626" strokeDasharray="4 4" />
+                  <Tooltip content={<SlotLoadTooltip />} />
+                  <Bar
+                    dataKey="overall_rate"
+                    name="综合挂号率"
+                    radius={[5, 5, 0, 0]}
+                    maxBarSize={38}
+                    className="cursor-pointer"
+                  >
+                    {overallChartData.map((entry) => (
+                      <Cell key={entry.department} fill={entry.color} />
+                    ))}
+                    <LabelList
+                      dataKey="overall_rate"
+                      position="top"
+                      formatter={(v: unknown) => `${v ?? 0}%`}
+                      style={{ fontSize: "10px", fill: "#334155", fontWeight: 600 }}
+                    />
+                  </Bar>
+                </BarChart>
+              )}
+            </ResponsiveContainer>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+            <div className="flex flex-wrap items-center gap-3">
+              {chartMode === "by_period" ? (
+                periodsToRender.map((p) => (
+                  <span key={p} className="inline-flex items-center gap-1">
+                    <span
+                      className="h-2 w-2 rounded-xs"
+                      style={{ backgroundColor: PERIOD_COLORS[p] || "#0284c7" }}
+                    />
+                    {p}
+                  </span>
+                ))
+              ) : (
+                <>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-xs bg-sky-600" />
+                    正常 (&lt;70%)
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-xs bg-amber-600" />
+                    中高 (70%-84%)
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-xs bg-red-600" />
+                    高负载 (≥85%)
+                  </span>
+                </>
+              )}
+            </div>
+            <span>点击柱条可联动筛选下方对应科室医生</span>
+          </div>
+        </div>
+      )}
+    </section>
+  );
 }
 
 export function DoctorDutyBoard({
@@ -487,40 +931,42 @@ export function DoctorDutyBoard({
         </button>
       </div>
 
-      {/* Triage Agent Match Banner */}
-      {(recommendedDepartment || recommendedDoctor) && (
+      {/* Scrollable body in compact drawer mode so chart + filters + doctor cards never clip */}
+      <div className={cn(compact ? "chat-scroll flex-1 overflow-y-auto" : "flex flex-col")}>
+        {/* Triage Agent Match Banner */}
+        {(recommendedDepartment || recommendedDoctor) && (
+          <div
+            className={cn(
+              "flex items-center justify-between gap-2 border-b border-hospital-200 bg-hospital-50/70 text-xs text-hospital-900",
+              compact ? "px-4 py-2" : "mt-3 rounded-xl border px-3.5 py-2.5"
+            )}
+          >
+            <div className="min-w-0">
+              <span className="font-semibold">分诊 Agent 实时匹配：</span>
+              <span>
+                {recommendedDepartment || "匹配科室"}
+                {recommendedDoctor ? ` · 优先推荐 ${recommendedDoctor}` : ""}
+              </span>
+            </div>
+            {selectedDept !== "all" && (
+              <button
+                type="button"
+                onClick={() => setSelectedDept("all")}
+                className="shrink-0 whitespace-nowrap text-[11px] font-medium text-hospital-700 underline-offset-2 hover:underline"
+              >
+                查看全部科室
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Filter & Search Toolbar */}
         <div
           className={cn(
-            "flex items-center justify-between gap-2 border-b border-hospital-200 bg-hospital-50/70 text-xs text-hospital-900",
-            compact ? "px-4 py-2" : "mt-3 rounded-xl border px-3.5 py-2.5"
+            "space-y-2.5 border-b border-slate-100 bg-slate-50/60",
+            compact ? "px-4 py-3" : "my-4 rounded-xl border p-3"
           )}
         >
-          <div className="min-w-0">
-            <span className="font-semibold">分诊 Agent 实时匹配：</span>
-            <span>
-              {recommendedDepartment || "匹配科室"}
-              {recommendedDoctor ? ` · 优先推荐 ${recommendedDoctor}` : ""}
-            </span>
-          </div>
-          {selectedDept !== "all" && (
-            <button
-              type="button"
-              onClick={() => setSelectedDept("all")}
-              className="shrink-0 whitespace-nowrap text-[11px] font-medium text-hospital-700 underline-offset-2 hover:underline"
-            >
-              查看全部科室
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Filter & Search Toolbar */}
-      <div
-        className={cn(
-          "space-y-2.5 border-b border-slate-100 bg-slate-50/60",
-          compact ? "px-4 py-3" : "my-4 rounded-xl border p-3"
-        )}
-      >
         <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="按科室筛选医生">
           <button
             type="button"
@@ -1000,10 +1446,17 @@ export function DoctorDutyBoard({
         </div>
       )}
 
+      {/* Department & Time-Slot Registration Rate Recharts Dashboard */}
+      <SlotLoadChartSection
+        stats={board?.slot_load_stats || []}
+        selectedDept={selectedDept}
+        onSelectDept={setSelectedDept}
+        compact={compact}
+      />
+
       {/* Doctor Cards List / Grid */}
       <div
         className={cn(
-          "chat-scroll flex-1 overflow-y-auto",
           compact ? "space-y-2.5 p-4" : "grid gap-3 md:grid-cols-2"
         )}
       >
@@ -1171,6 +1624,7 @@ export function DoctorDutyBoard({
             );
           })
         )}
+      </div>
       </div>
     </div>
   );

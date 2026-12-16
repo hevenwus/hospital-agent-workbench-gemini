@@ -65,12 +65,19 @@ async def startup():
     )
     if settings.postgres_ready:
         try:
-            from app.db import init_schema
+            from app.db import init_schema, run_seed_sql
 
             ok = init_schema()
-            logger.info("DB schema init: %s", "ok" if ok else "skipped/failed")
+            seeded = run_seed_sql() if ok else False
+            logger.info(
+                "PostgreSQL init: schema=%s, seed=%s",
+                "ok" if ok else "failed",
+                "ok" if seeded else "skipped/failed",
+            )
         except Exception as e:
-            logger.warning("DB schema init error: %s", e)
+            logger.warning("PostgreSQL schema/seed init error: %s", e)
+    else:
+        logger.warning("DATABASE_URL not configured; PostgreSQL persistence unavailable.")
 
     from app.agents.checkpointer import get_checkpointer, get_checkpointer_backend
     from app.agents.supervisor import get_hospital_graph

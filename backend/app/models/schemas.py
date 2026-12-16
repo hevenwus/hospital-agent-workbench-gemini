@@ -280,9 +280,20 @@ class DoctorDutyRecord(BaseModel):
     updated_at: str
 
 
+class DepartmentSlotLoadStat(BaseModel):
+    department: str
+    time_period: str
+    slot_count: int = 0
+    total_quota: int = 0
+    booked_count: int = 0
+    remaining_quota: int = 0
+    registration_rate: float = 0.0
+
+
 class DoctorScheduleBoardResponse(BaseModel):
     doctors: list[DoctorDutyRecord] = Field(default_factory=list)
     departments: list[str] = Field(default_factory=list)
+    slot_load_stats: list[DepartmentSlotLoadStat] = Field(default_factory=list)
     refreshed_at: str
 
 

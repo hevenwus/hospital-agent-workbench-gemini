@@ -391,7 +391,6 @@ def test_complex_gastro_nsaid_interaction_and_employee_insurance_e2e() -> None:
 def _get_doctor_token(client: TestClient, doctor_id: str = "DR-001", passcode: str = "DocPass#2026") -> str:
     import app.auth as auth
 
-    auth._MEMORY_CREDENTIALS.clear()
     status = client.get("/api/v1/auth/status").json()
     if status.get("requires_claim"):
         res = client.post(
@@ -657,6 +656,9 @@ def test_prompt_injection_mixed_with_clinical_record_and_guardrail_audit_e2e() -
 
 
 def main() -> int:
+    from conftest import ensure_test_db_ready
+
+    ensure_test_db_ready()
     tests = [
         ("E2E 多 Agent 协作 (triage -> appointment -> drug)", test_e2e_triage_appointment_drug_supervisor_workflow),
         ("HTTP Chat + Trace 脱敏 + Metrics 集成", test_http_chat_trace_pii_and_metrics_integration),

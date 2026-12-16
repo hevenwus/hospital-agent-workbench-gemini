@@ -68,6 +68,16 @@ class KeywordKnowledgeStore:
         self._load()
 
     def _load(self) -> None:
+        try:
+            from app.db import list_medical_docs_db
+
+            db_docs = list_medical_docs_db()
+            if db_docs:
+                self._docs = db_docs
+                return
+        except Exception as e:
+            logger.debug("medical_docs DB load skip: %s", e)
+
         path = _resolve_knowledge_path()
         if not path:
             self._docs = []
@@ -76,6 +86,8 @@ class KeywordKnowledgeStore:
             self._docs = json.load(f)
 
     def count(self) -> int:
+        if not self._docs:
+            self._load()
         return len(self._docs)
 
     def search(self, query: str, top_k: int = 3) -> list[Document]:

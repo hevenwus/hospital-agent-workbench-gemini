@@ -59,13 +59,16 @@ CREATE INDEX IF NOT EXISTS idx_medical_docs_embedding_hnsw ON medical_docs USING
 
 -- 3. Persistent Chat Session Index (paired with LangGraph PostgresSaver thread_id)
 CREATE TABLE IF NOT EXISTS chat_sessions (
-    session_id  TEXT PRIMARY KEY,
-    title       TEXT NOT NULL,
-    patient_id  TEXT,
-    last_risk   TEXT NOT NULL DEFAULT 'low',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    session_id      TEXT PRIMARY KEY,
+    title           TEXT NOT NULL,
+    patient_id      TEXT,
+    last_risk       TEXT NOT NULL DEFAULT 'low',
+    handoff_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS handoff_summary JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions (updated_at DESC);
 

@@ -1,4 +1,4 @@
-"""HITL pending & audit store: PostgreSQL first with SLA tracking & tool evidence, memory fallback."""
+"""HITL pending & audit store backed strictly by PostgreSQL."""
 from __future__ import annotations
 
 import json
@@ -7,11 +7,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.config import get_settings
+from app.db import db_conn
 
 logger = logging.getLogger("hospital-agent.hitl")
-
-_memory: dict[str, dict[str, Any]] = {}
-_memory_history: list[dict[str, Any]] = []
 
 
 def _parse_iso(dt_val: Any) -> datetime | None:
@@ -56,26 +54,12 @@ def save_pending(
     from app.agents.pii import redact_pii, redact_value
 
     sla_minutes = max(1, int(get_settings().hitl_sla_minutes or 15))
-    now = datetime.now(timezone.utc)
-    sla_dt = now + timedelta(minutes=sla_minutes)
+    sla_dt = datetime.now(timezone.utc) + timedelta(minutes=sla_minutes)
     safe_message = redact_pii(message).redacted_text
     safe_draft = redact_pii(draft_reply).redacted_text
     serialized_tools = redact_value(_serialize_tools(tool_calls))
 
-    payload = {
-        "session_id": session_id,
-        "message": safe_message,
-        "draft_reply": safe_draft,
-        "agent_path": agent_path or [],
-        "risk_level": risk_level,
-        "tool_calls": serialized_tools,
-        "sla_deadline": sla_dt.isoformat(),
-        "created_at": now.isoformat(),
-        "status": "pending",
-    }
     try:
-        from app.db import db_conn
-
         with db_conn() as conn:
             conn.execute(
                 """
@@ -109,16 +93,12 @@ def save_pending(
                     sla_dt,
                 ),
             )
-        return
     except Exception as e:
-        logger.warning("HITL write failed, memory fallback: %s", e)
-        _memory[token] = payload
+        logger.warning("HITL PostgreSQL save_pending failed: %s", e)
 
 
 def pop_pending(token: str) -> dict[str, Any] | None:
     try:
-        from app.db import db_conn
-
         with db_conn() as conn:
             row = conn.execute(
                 """
@@ -130,7 +110,7 @@ def pop_pending(token: str) -> dict[str, Any] | None:
                 (token,),
             ).fetchone()
             if not row:
-                return _memory.pop(token, None)
+                return None
             sla_iso, remaining, breached = _compute_sla(row.get("sla_deadline"))
             return {
                 "token": row["token"],
@@ -147,8 +127,8 @@ def pop_pending(token: str) -> dict[str, Any] | None:
                 "status": row["status"],
             }
     except Exception as e:
-        logger.warning("HITL read failed, memory fallback: %s", e)
-        return _memory.pop(token, None)
+        logger.warning("HITL PostgreSQL pop_pending failed: %s", e)
+        return None
 
 
 def resolve(
@@ -160,8 +140,6 @@ def resolve(
     pending_snapshot: dict[str, Any] | None = None,
 ) -> None:
     try:
-        from app.db import db_conn
-
         with db_conn() as conn:
             conn.execute(
                 """
@@ -176,35 +154,11 @@ def resolve(
                 (status, doctor_id, note, token),
             )
     except Exception as e:
-        logger.warning("HITL resolve failed: %s", e)
-
-    popped = _memory.pop(token, None) or pending_snapshot
-    if popped is not None:
-        _memory_history.insert(
-            0,
-            {
-                "token": token,
-                "session_id": popped.get("session_id", ""),
-                "message": popped.get("message", ""),
-                "draft_reply": popped.get("draft_reply", ""),
-                "agent_path": popped.get("agent_path") or [],
-                "risk_level": popped.get("risk_level") or "high",
-                "tool_calls": popped.get("tool_calls") or [],
-                "status": status,
-                "doctor_id": doctor_id,
-                "note": note,
-                "created_at": str(popped.get("created_at") or ""),
-                "resolved_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        if len(_memory_history) > 100:
-            del _memory_history[100:]
+        logger.warning("HITL PostgreSQL resolve failed: %s", e)
 
 
 def list_pending(limit: int = 50) -> list[dict[str, Any]]:
     try:
-        from app.db import db_conn
-
         with db_conn() as conn:
             rows = conn.execute(
                 """
@@ -242,27 +196,12 @@ def list_pending(limit: int = 50) -> list[dict[str, Any]]:
             )
         return results
     except Exception as e:
-        logger.debug("HITL list_pending fallback to memory: %s", e)
-        items: list[dict[str, Any]] = []
-        for tok, val in _memory.items():
-            sla_iso, remaining, breached = _compute_sla(val.get("sla_deadline"))
-            items.append(
-                {
-                    "token": tok,
-                    **val,
-                    "sla_deadline": sla_iso,
-                    "sla_remaining_seconds": remaining,
-                    "sla_breached": breached,
-                }
-            )
-        items.sort(key=lambda x: x.get("sla_remaining_seconds", 0))
-        return items[:limit]
+        logger.warning("HITL PostgreSQL list_pending failed: %s", e)
+        return []
 
 
 def list_history(limit: int = 50) -> list[dict[str, Any]]:
     try:
-        from app.db import db_conn
-
         with db_conn() as conn:
             rows = conn.execute(
                 """
@@ -302,5 +241,5 @@ def list_history(limit: int = 50) -> list[dict[str, Any]]:
             for row in (rows or [])
         ]
     except Exception as e:
-        logger.debug("HITL list_history fallback to memory: %s", e)
-        return _memory_history[:limit]
+        logger.warning("HITL PostgreSQL list_history failed: %s", e)
+        return []

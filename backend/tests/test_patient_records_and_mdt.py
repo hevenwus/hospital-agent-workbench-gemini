@@ -12,22 +12,15 @@ from app.auth import create_access_token  # noqa: E402
 from app.main import app  # noqa: E402
 
 
-def _isolate_stores(monkeypatch):
-    import app.db as db_mod
+def _isolate_stores():
+    from conftest import ensure_test_db_ready, reset_test_db_state
 
-    monkeypatch.setattr(db_mod, "list_patient_records_db", lambda limit=200: [])
-    monkeypatch.setattr(db_mod, "upsert_patient_record_db", lambda record: None)
-    monkeypatch.setattr(db_mod, "list_mdt_invitations_db", lambda limit=100: [])
-    monkeypatch.setattr(db_mod, "upsert_mdt_invitation_db", lambda invite: None)
-    monkeypatch.setattr(patient_store, "list_patient_records_db", lambda limit=200: [])
-    monkeypatch.setattr(patient_store, "upsert_patient_record_db", lambda record: None)
-    monkeypatch.setattr(mdt_store, "list_mdt_invitations_db", lambda limit=100: [])
-    monkeypatch.setattr(mdt_store, "upsert_mdt_invitation_db", lambda invite: None)
-    mdt_store._MEMORY_INVITES.clear()
+    ensure_test_db_ready()
+    reset_test_db_state()
 
 
-def test_patient_records_search_create_update_and_add_visit(monkeypatch):
-    _isolate_stores(monkeypatch)
+def test_patient_records_search_create_update_and_add_visit():
+    _isolate_stores()
     client = TestClient(app)
 
     # 1. Seeded directory listing
@@ -112,8 +105,8 @@ def test_patient_records_search_create_update_and_add_visit(monkeypatch):
     assert visited["visits"][0]["diagnosis"] == "急性痛风性关节炎"
 
 
-def test_mdt_invitations_dispatch_and_rbac_status_updates(monkeypatch):
-    _isolate_stores(monkeypatch)
+def test_mdt_invitations_dispatch_and_rbac_status_updates():
+    _isolate_stores()
     client = TestClient(app)
 
     # 1. Dispatch succeeds for MDT-enabled doctor (DR-002 accepts_mdt=True)
@@ -220,4 +213,34 @@ def test_mdt_invitations_dispatch_and_rbac_status_updates(monkeypatch):
     assert res_exp_md.status_code == 200
     assert "MRN-20260103" in res_exp_md.text
     assert invite_id in res_exp_md.text
+
+
+def test_doctor_schedule_slot_load_stats_and_pg_env_resolution(monkeypatch):
+    _isolate_stores()
+    client = TestClient(app)
+
+    res = client.get("/api/v1/doctors/schedules")
+    assert res.status_code == 200
+    data = res.json()
+    stats = data.get("slot_load_stats") or []
+    assert len(stats) >= 6
+    assert any(s["department"] == "心内科" and s["time_period"] == "上午" for s in stats)
+    for row in stats:
+        assert row["total_quota"] > 0
+        assert 0.0 <= row["registration_rate"] <= 100.0
+        assert row["booked_count"] + row["remaining_quota"] == row["total_quota"]
+
+    from app.config import Settings
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    monkeypatch.setenv("PGHOST", "127.0.0.1")
+    monkeypatch.setenv("PGPORT", "5432")
+    monkeypatch.setenv("PGUSER", "hospital")
+    monkeypatch.setenv("PGPASSWORD", "secret@pass")
+    monkeypatch.setenv("PGDATABASE", "hospital_agent")
+    s = Settings(_env_file=None)
+    assert s.postgres_ready
+    assert s.database_url == "postgresql://hospital:secret%40pass@127.0.0.1:5432/hospital_agent"
+
 
