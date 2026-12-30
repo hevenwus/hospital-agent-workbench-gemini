@@ -36,6 +36,12 @@ function baseUrl() {
   return raw.replace(/\/$/, "");
 }
 
+let _activeBearerToken: string | null = null;
+
+export function setApiAuthToken(token: string | null) {
+  _activeBearerToken = token;
+}
+
 async function request<T>(
   path: string,
   init?: RequestInit,
@@ -46,8 +52,9 @@ async function request<T>(
     "Content-Type": "application/json",
     ...((init?.headers as Record<string, string>) || {}),
   };
-  if (bearerToken) {
-    headers["Authorization"] = `Bearer ${bearerToken}`;
+  const resolvedToken = bearerToken ?? _activeBearerToken;
+  if (resolvedToken) {
+    headers["Authorization"] = `Bearer ${resolvedToken}`;
   }
   const res = await fetch(url, {
     ...init,
@@ -86,6 +93,14 @@ export function loginDoctor(doctorId: string, passcode: string) {
     method: "POST",
     body: JSON.stringify({ doctor_id: doctorId, passcode }),
   });
+}
+
+export function logoutSession(token?: string | null) {
+  return request<{ status: string; user_id: string }>(
+    "/api/v1/auth/logout",
+    { method: "POST" },
+    token
+  );
 }
 
 export function createPatientSession(patientId?: string) {

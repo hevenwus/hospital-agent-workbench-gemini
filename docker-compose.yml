@@ -1,16 +1,62 @@
 services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hospital}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hospital_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-hospital_agent}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+      - ./sql/002_seed_medical_docs.sql:/docker-entrypoint-initdb.d/002_seed_medical_docs.sql:ro
+      - ./sql/003_phase2_auth_his.sql:/docker-entrypoint-initdb.d/003_phase2_auth_his.sql:ro
+      - ./sql/004_phase3_compliance.sql:/docker-entrypoint-initdb.d/004_phase3_compliance.sql:ro
+      - ./sql/005_patient_records_mdt.sql:/docker-entrypoint-initdb.d/005_patient_records_mdt.sql:ro
+      - ./sql/006_his_and_seed_data.sql:/docker-entrypoint-initdb.d/006_his_and_seed_data.sql:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hospital} -d ${POSTGRES_DB:-hospital_agent}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
-    image: hospital-agent-backend:1.1.0
+    image: hospital-agent-backend:3.0.0
     ports:
       - "8000:8000"
     env_file:
       - .env
     environment:
-      - APP_ENV=production
-      - LOG_LEVEL=INFO
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-hospital}:${POSTGRES_PASSWORD:-hospital_dev_pass}@postgres:5432/${POSTGRES_DB:-hospital_agent}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      USE_POSTGRES_CHECKPOINTER: ${USE_POSTGRES_CHECKPOINTER:-true}
+      USE_PGVECTOR_RAG: ${USE_PGVECTOR_RAG:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
@@ -18,3 +64,23 @@ services:
       timeout: 5s
       retries: 3
       start_period: 25s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        API_PROXY_TARGET: http://backend:8000
+    image: hospital-agent-frontend:3.0.0
+    ports:
+      - "3000:3000"
+    environment:
+      API_PROXY_TARGET: http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

@@ -78,6 +78,7 @@ class Settings(BaseSettings):
 
     database_url: str | None = Field(None, alias="DATABASE_URL")
     use_postgres_checkpointer: bool = Field(True, alias="USE_POSTGRES_CHECKPOINTER")
+    redis_url: str | None = Field(None, alias="REDIS_URL")
 
     use_pgvector_rag: bool = Field(True, alias="USE_PGVECTOR_RAG")
     embedding_model: str = Field("text-embedding-3-small", alias="EMBEDDING_MODEL")

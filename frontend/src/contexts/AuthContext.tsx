@@ -13,6 +13,8 @@ import {
   createPatientSession,
   getAuthStatus,
   loginDoctor,
+  logoutSession,
+  setApiAuthToken,
 } from "@/lib/api";
 import type { AuthStatus, UserRole } from "@/lib/types";
 
@@ -39,6 +41,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
 
+  useEffect(() => {
+    setApiAuthToken(token);
+  }, [token]);
+
   const refreshStatus = useCallback(async () => {
     setLoadingStatus(true);
     try {
@@ -54,6 +60,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInPatient = useCallback(async () => {
     try {
       const res = await createPatientSession();
+      setApiAuthToken(res.access_token);
       setToken(res.access_token);
       setRole(res.role);
       setUserId(res.user_id);
@@ -70,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const claimDoctor = useCallback(
     async (doctorId: string, passcode: string) => {
       const res = await claimDoctorPasscode(doctorId, passcode);
+      setApiAuthToken(res.access_token);
       setToken(res.access_token);
       setRole(res.role);
       setUserId(res.user_id);
@@ -81,6 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInDoctor = useCallback(
     async (doctorId: string, passcode: string) => {
       const res = await loginDoctor(doctorId, passcode);
+      setApiAuthToken(res.access_token);
       setToken(res.access_token);
       setRole(res.role);
       setUserId(res.user_id);
@@ -89,11 +98,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    const currentToken = token;
+    if (currentToken) {
+      await logoutSession(currentToken).catch(() => {});
+    }
+    setApiAuthToken(null);
     setToken(null);
     setRole(null);
     setUserId(null);
     await signInPatient();
-  }, [signInPatient]);
+  }, [token, signInPatient]);
 
   return (
     <AuthContext.Provider

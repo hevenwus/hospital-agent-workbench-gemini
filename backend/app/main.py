@@ -11,7 +11,9 @@ from fastapi.responses import JSONResponse
 load_dotenv()
 
 from app.api.routes import router  # noqa: E402
+from app.auth import validate_jwt_secret  # noqa: E402
 from app.config import get_settings  # noqa: E402
+from app.rate_limit import RateLimitMiddleware  # noqa: E402
 
 settings = get_settings()
 
@@ -36,9 +38,11 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "Retry-After"],
 )
+app.add_middleware(RateLimitMiddleware)
 
 app.include_router(router, prefix="/api/v1", tags=["workbench"])
 
@@ -57,6 +61,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 @app.on_event("startup")
 async def startup():
+    validate_jwt_secret()
     logger.info(
         "starting | env=%s | model=%s | tracing=%s",
         settings.app_env,

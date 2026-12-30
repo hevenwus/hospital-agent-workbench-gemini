@@ -21,6 +21,8 @@ psql "$DATABASE_URL" -f sql/001_init_schema.sql
 psql "$DATABASE_URL" -f sql/002_seed_medical_docs.sql
 psql "$DATABASE_URL" -f sql/003_phase2_auth_his.sql
 psql "$DATABASE_URL" -f sql/004_phase3_compliance.sql
+psql "$DATABASE_URL" -f sql/005_patient_records_mdt.sql
+psql "$DATABASE_URL" -f sql/006_his_and_seed_data.sql
 ```
 
 2. **启动 Python 后端（`backend/`）**：

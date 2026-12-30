@@ -67,6 +67,7 @@ class ChatResponse(BaseModel):
     trace_id: str | None = None
     routing_reason: str | None = None
     handoff_summary: dict[str, Any] = Field(default_factory=dict)
+    steps: list[Any] = Field(default_factory=list)
 
 
 class HITLDecision(BaseModel):

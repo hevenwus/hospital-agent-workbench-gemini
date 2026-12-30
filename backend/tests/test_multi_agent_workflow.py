@@ -131,8 +131,13 @@ def test_http_chat_trace_pii_and_metrics_integration() -> None:
             assert data["handoff_summary"]["appointment_inherited_from_triage"] is True
             assert data["trace_id"]
 
+            from app.auth import create_access_token
+
+            doc_tok, _ = create_access_token(subject="DR-TEST", role="doctor")
+            doc_headers = {"Authorization": f"Bearer {doc_tok}"}
+
             # Inspect persisted trace via GET /api/v1/traces
-            traces_resp = client.get("/api/v1/traces")
+            traces_resp = client.get("/api/v1/traces", headers=doc_headers)
             assert traces_resp.status_code == 200
             traces_body = traces_resp.json()
             assert "mermaid" in traces_body
@@ -158,7 +163,7 @@ def test_http_chat_trace_pii_and_metrics_integration() -> None:
                 assert st.get("state_diff")
 
             # Verify observability metrics reflect multi-agent usage & per-agent stats
-            metrics_resp = client.get("/api/v1/metrics")
+            metrics_resp = client.get("/api/v1/metrics", headers=doc_headers)
             assert metrics_resp.status_code == 200
             metrics = metrics_resp.json()
             assert metrics["total_requests"] >= 1
@@ -172,7 +177,9 @@ def test_http_chat_trace_pii_and_metrics_integration() -> None:
             assert stats_by_agent["drug"]["calls"] >= 1
 
             # Verify full JSON export endpoint & PII sanitization
-            export_resp = client.get(f"/api/v1/traces/export?session_id={session_id}")
+            export_resp = client.get(
+                f"/api/v1/traces/export?session_id={session_id}", headers=doc_headers
+            )
             assert export_resp.status_code == 200
             assert "attachment;" in export_resp.headers.get("content-disposition", "")
             export_body = export_resp.json()
@@ -252,7 +259,13 @@ def test_multi_turn_memory_forced_routing_and_max_hop_guard() -> None:
             assert t2.json()["agent_path"] == ["supervisor", "appointment", "supervisor", "final"]
             assert "神经内科" in t2.json()["reply"]
 
-            hist = client.get(f"/api/v1/sessions/{session_id}")
+            from app.auth import create_access_token
+
+            pat_tok, _ = create_access_token(subject="PAT-MEM", role="patient")
+            hist = client.get(
+                f"/api/v1/sessions/{session_id}",
+                headers={"Authorization": f"Bearer {pat_tok}"},
+            )
             assert hist.status_code == 200
             assert len(hist.json()["messages"]) >= 2
 
@@ -341,7 +354,13 @@ def test_complex_cardiology_contrast_metformin_resident_insurance_e2e() -> None:
             assert "50%–70%" in reply
             assert data["guardrails"]["pii_redacted_count"] >= 4
 
-            export_resp = client.get(f"/api/v1/traces/export?session_id={session_id}")
+            from app.auth import create_access_token
+
+            doc_tok, _ = create_access_token(subject="DR-TEST", role="doctor")
+            export_resp = client.get(
+                f"/api/v1/traces/export?session_id={session_id}",
+                headers={"Authorization": f"Bearer {doc_tok}"},
+            )
             assert export_resp.status_code == 200
             exported_text = export_resp.text
             for raw_pii in ("陈建国", "310104196508121234", "13918881234", "BL2026088"):
@@ -490,7 +509,13 @@ def test_complex_case_his_timeout_resilience_and_partial_degradation_e2e() -> No
             assert "请勿编造号源" in data["reply"]
             assert "出血风险" in data["reply"]
 
-            metrics = client.get("/api/v1/metrics").json()
+            from app.auth import create_access_token
+
+            doc_tok, _ = create_access_token(subject="DR-TEST", role="doctor")
+            metrics = client.get(
+                "/api/v1/metrics",
+                headers={"Authorization": f"Bearer {doc_tok}"},
+            ).json()
             assert metrics["tool_error_count"] >= 1
             assert metrics["tool_error_rate"] > 0
             appt_stat = next(s for s in metrics["agent_stats"] if s["agent"] == "appointment")

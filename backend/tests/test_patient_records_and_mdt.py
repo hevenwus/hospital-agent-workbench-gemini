@@ -22,9 +22,14 @@ def _isolate_stores():
 def test_patient_records_search_create_update_and_add_visit():
     _isolate_stores()
     client = TestClient(app)
+    doc_tok, _ = create_access_token(subject="DR-001", role="doctor")
+    doc_headers = {"Authorization": f"Bearer {doc_tok}"}
+
+    # 0. Unauthenticated access is blocked
+    assert client.get("/api/v1/patients").status_code == 401
 
     # 1. Seeded directory listing
-    res_all = client.get("/api/v1/patients")
+    res_all = client.get("/api/v1/patients", headers=doc_headers)
     assert res_all.status_code == 200
     body_all = res_all.json()
     assert body_all["total"] >= 3
@@ -38,7 +43,7 @@ def test_patient_records_search_create_update_and_add_visit():
         ("支气管哮喘", "李敏"),
         ("造影", None),
     ]:
-        r = client.get("/api/v1/patients", params={"q": kw})
+        r = client.get("/api/v1/patients", params={"q": kw}, headers=doc_headers)
         assert r.status_code == 200
         rows = r.json()["patients"]
         assert len(rows) >= 1
@@ -62,7 +67,7 @@ def test_patient_records_search_create_update_and_add_visit():
             "treatment_plan": "硝苯地平控释片 30mg qd 规律监测",
         },
     }
-    res_create = client.post("/api/v1/patients", json=create_payload)
+    res_create = client.post("/api/v1/patients", json=create_payload, headers=doc_headers)
     assert res_create.status_code == 200
     created = res_create.json()
     assert created["mrn"] == "MRN-TEST-9001"
@@ -71,7 +76,7 @@ def test_patient_records_search_create_update_and_add_visit():
     pid = created["patient_id"]
 
     # 4. Duplicate MRN returns 409
-    res_dup = client.post("/api/v1/patients", json=create_payload)
+    res_dup = client.post("/api/v1/patients", json=create_payload, headers=doc_headers)
     assert res_dup.status_code == 409
 
     # 5. Update history & allergy records
@@ -81,6 +86,7 @@ def test_patient_records_search_create_update_and_add_visit():
             "medical_history": ["高血压2级", "高尿酸血症", "痛风性关节炎"],
             "allergies": ["头孢克洛皮疹", "别嘌醇过敏"],
         },
+        headers=doc_headers,
     )
     assert res_patch.status_code == 200
     patched = res_patch.json()
@@ -98,6 +104,7 @@ def test_patient_records_search_create_update_and_add_visit():
             "diagnosis": "急性痛风性关节炎",
             "treatment_plan": "依托考昔短期抗炎，避免别嘌醇",
         },
+        headers=doc_headers,
     )
     assert res_visit.status_code == 200
     visited = res_visit.json()
@@ -108,10 +115,13 @@ def test_patient_records_search_create_update_and_add_visit():
 def test_mdt_invitations_dispatch_and_rbac_status_updates():
     _isolate_stores()
     client = TestClient(app)
+    doc_tok, _ = create_access_token(subject="DR-002", role="doctor")
+    doc_headers = {"Authorization": f"Bearer {doc_tok}"}
 
     # 1. Dispatch succeeds for MDT-enabled doctor (DR-002 accepts_mdt=True)
     res_ok = client.post(
         "/api/v1/doctors/DR-002/mdt-invite",
+        headers=doc_headers,
         json={
             "patient_id": "PAT-202603",
             "patient_summary": "王芳（MRN-20260103）· 偏头痛合并高血压3级",
@@ -129,6 +139,7 @@ def test_mdt_invitations_dispatch_and_rbac_status_updates():
     # 2. Rejects doctor who does not accept MDT (DR-003 accepts_mdt=False -> 400)
     res_disabled = client.post(
         "/api/v1/doctors/DR-003/mdt-invite",
+        headers=doc_headers,
         json={
             "patient_summary": "常规门诊复查",
             "reason": "申请会诊",
@@ -137,8 +148,9 @@ def test_mdt_invitations_dispatch_and_rbac_status_updates():
     )
     assert res_disabled.status_code == 400
 
-    # 3. Listing invitations returns the new record
-    res_list = client.get("/api/v1/mdt/invitations")
+    # 3. Listing invitations returns the new record (requires doctor role)
+    assert client.get("/api/v1/mdt/invitations").status_code == 401
+    res_list = client.get("/api/v1/mdt/invitations", headers=doc_headers)
     assert res_list.status_code == 200
     invs = res_list.json()["invitations"]
     assert any(x["invite_id"] == invite_id for x in invs)
@@ -158,10 +170,9 @@ def test_mdt_invitations_dispatch_and_rbac_status_updates():
     )
     assert res_pat.status_code == 403
 
-    doc_tok, _ = create_access_token(subject="DR-002", role="doctor")
     res_doc = client.patch(
         f"/api/v1/mdt/invitations/{invite_id}",
-        headers={"Authorization": f"Bearer {doc_tok}"},
+        headers=doc_headers,
         json={"status": "accepted", "note": "已阅片，15分钟内接入会诊"},
     )
     assert res_doc.status_code == 200
@@ -187,7 +198,7 @@ def test_mdt_invitations_dispatch_and_rbac_status_updates():
 
     res_min_doc = client.post(
         f"/api/v1/mdt/invitations/{invite_id}/minutes",
-        headers={"Authorization": f"Bearer {doc_tok}"},
+        headers=doc_headers,
         json={
             "consultation_minutes": "神经-心内 MDT 意见：避免含碘造影剂，改用平扫 MRI；联系手机 13800138000。",
             "mark_completed": True,
@@ -202,14 +213,22 @@ def test_mdt_invitations_dispatch_and_rbac_status_updates():
     assert len(min_body["timeline"]) == 3
 
     # 6. Export structured patient EMR & clinical summary report (JSON + Markdown)
-    res_exp_json = client.get("/api/v1/patients/PAT-202603/export", params={"format": "json"})
+    res_exp_json = client.get(
+        "/api/v1/patients/PAT-202603/export",
+        params={"format": "json"},
+        headers=doc_headers,
+    )
     assert res_exp_json.status_code == 200
     exp_data = res_exp_json.json()
     assert exp_data["patient"]["mrn"] == "MRN-20260103"
     assert exp_data["summary"]["related_mdt_count"] >= 1
     assert any(m["invite_id"] == invite_id for m in exp_data["mdt_consultations"])
 
-    res_exp_md = client.get("/api/v1/patients/PAT-202603/export", params={"format": "markdown"})
+    res_exp_md = client.get(
+        "/api/v1/patients/PAT-202603/export",
+        params={"format": "markdown"},
+        headers=doc_headers,
+    )
     assert res_exp_md.status_code == 200
     assert "MRN-20260103" in res_exp_md.text
     assert invite_id in res_exp_md.text

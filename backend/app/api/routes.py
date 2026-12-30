@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from app import hitl_store, mdt_store, patient_store
@@ -30,8 +30,9 @@ from app.auth import (
     create_access_token,
     get_auth_status,
     get_current_principal,
-    get_optional_principal,
+    register_doctor_account,
     require_doctor_role,
+    revoke_token,
 )
 from app.config import get_settings
 from app.db import list_audit_logs, list_chat_sessions, upsert_chat_session
@@ -135,6 +136,7 @@ def _persist_chat_outcome(
         trace_id=trace_id,
         routing_reason=result.get("routing_reason"),
         handoff_summary=result.get("handoff_summary") or {},
+        steps=result.get("steps") or [],
     )
 
 
@@ -170,6 +172,12 @@ async def health_detail():
         "traces_count": len(list_traces(50)),
     }
     try:
+        from app.redis_store import redis_backend_status
+
+        detail["redis"] = redis_backend_status()
+    except Exception as e:
+        detail["redis"] = {"configured": False, "backend": "memory", "error": str(e)}
+    try:
         from app.db import ping
 
         detail["postgres"] = ping()
@@ -201,8 +209,10 @@ async def auth_doctor_claim(req: DoctorAuthRequest):
 
 
 @router.post("/auth/doctor/login", response_model=TokenResponse)
-async def auth_doctor_login(req: DoctorAuthRequest):
-    principal = authenticate_doctor(req.doctor_id, req.passcode)
+async def auth_doctor_login(req: DoctorAuthRequest, request: Request):
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else None)
+    principal = authenticate_doctor(req.doctor_id, req.passcode, client_ip=client_ip)
     token, expires_in = create_access_token(subject=principal.sub, role="doctor")
     return TokenResponse(
         access_token=token,
@@ -210,6 +220,20 @@ async def auth_doctor_login(req: DoctorAuthRequest):
         user_id=principal.sub,
         expires_in=expires_in,
     )
+
+
+@router.post("/auth/doctor/register")
+async def auth_doctor_register(
+    req: DoctorAuthRequest,
+    doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    return register_doctor_account(req.doctor_id, req.passcode, created_by=doctor.sub)
+
+
+@router.post("/auth/logout")
+async def auth_logout(principal: AuthPrincipal = Depends(get_current_principal)):
+    revoke_token(principal.jti, principal.exp)
+    return {"status": "logged_out", "user_id": principal.sub}
 
 
 @router.post("/auth/patient/session", response_model=TokenResponse)
@@ -455,7 +479,9 @@ async def hitl_decide(
 
 
 @router.get("/sessions", response_model=ChatSessionsResponse)
-async def get_sessions():
+async def get_sessions(
+    _principal: AuthPrincipal = Depends(get_current_principal),
+):
     rows = list_chat_sessions(50)
     if rows:
         return ChatSessionsResponse(
@@ -486,7 +512,10 @@ async def get_sessions():
 
 
 @router.get("/sessions/{session_id}", response_model=SessionHistory)
-async def get_session(session_id: str):
+async def get_session(
+    session_id: str,
+    _principal: AuthPrincipal = Depends(get_current_principal),
+):
     graph = get_hospital_graph()
     config = {"configurable": {"thread_id": session_id}}
     try:
@@ -509,7 +538,10 @@ async def get_session(session_id: str):
 
 
 @router.get("/traces")
-async def get_traces(limit: int = Query(default=50, ge=1, le=200)):
+async def get_traces(
+    limit: int = Query(default=50, ge=1, le=200),
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     return {
         "traces": [t.model_dump() for t in list_traces(limit)],
         "mermaid": get_mermaid_graph(),
@@ -522,6 +554,7 @@ async def export_traces(
     agent: AgentType | None = Query(default=None),
     q: str | None = Query(default=None, max_length=200),
     session_id: str | None = Query(default=None, max_length=128),
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
 ):
     agent_val = agent.value if agent else None
     records = list_traces_filtered(
@@ -555,13 +588,17 @@ async def export_traces(
 
 
 @router.get("/metrics", response_model=MetricsResponse)
-async def get_metrics():
+async def get_metrics(
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     return compute_metrics(200)
 
 
 @router.get("/eval", response_model=EvalReport)
 @router.post("/eval", response_model=EvalReport)
-async def run_eval():
+async def run_eval(
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     return run_eval_suite()
 
 
@@ -609,6 +646,7 @@ async def update_doctor_duty_status(
 async def list_patients_endpoint(
     q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=100, ge=1, le=200),
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
 ):
     items = patient_store.list_patients(query=q, limit=limit)
     return PatientRecordsResponse(
@@ -618,7 +656,10 @@ async def list_patients_endpoint(
 
 
 @router.get("/patients/{patient_id}", response_model=PatientRecord)
-async def get_patient_endpoint(patient_id: str):
+async def get_patient_endpoint(
+    patient_id: str,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     record = patient_store.get_patient(patient_id)
     if not record:
         raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
@@ -626,7 +667,10 @@ async def get_patient_endpoint(patient_id: str):
 
 
 @router.post("/patients", response_model=PatientRecord)
-async def create_patient_endpoint(body: PatientRecordCreate):
+async def create_patient_endpoint(
+    body: PatientRecordCreate,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     try:
         record = patient_store.create_patient(body)
     except ValueError as exc:
@@ -635,7 +679,11 @@ async def create_patient_endpoint(body: PatientRecordCreate):
 
 
 @router.patch("/patients/{patient_id}", response_model=PatientRecord)
-async def update_patient_endpoint(patient_id: str, body: PatientRecordUpdate):
+async def update_patient_endpoint(
+    patient_id: str,
+    body: PatientRecordUpdate,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     updated = patient_store.update_patient(patient_id, body)
     if not updated:
         raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
@@ -643,7 +691,11 @@ async def update_patient_endpoint(patient_id: str, body: PatientRecordUpdate):
 
 
 @router.post("/patients/{patient_id}/visits", response_model=PatientRecord)
-async def add_patient_visit_endpoint(patient_id: str, body: PatientVisitCreate):
+async def add_patient_visit_endpoint(
+    patient_id: str,
+    body: PatientVisitCreate,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
     updated = patient_store.add_patient_visit(patient_id, body)
     if not updated:
         raise HTTPException(status_code=404, detail=f"未找到患者病历档案：{patient_id}")
@@ -654,6 +706,7 @@ async def add_patient_visit_endpoint(patient_id: str, body: PatientVisitCreate):
 async def export_patient_report_endpoint(
     patient_id: str,
     format: str = Query(default="json", pattern="^(json|markdown)$"),
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
 ):
     record = patient_store.get_patient(patient_id)
     if not record:
@@ -691,6 +744,7 @@ async def list_mdt_invitations_endpoint(
     doctor_id: str | None = Query(default=None, max_length=64),
     status: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=50, ge=1, le=200),
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
 ):
     items = mdt_store.list_invitations(doctor_id=doctor_id, status=status, limit=limit)
     return MdtInvitationsResponse(
@@ -703,13 +757,9 @@ async def list_mdt_invitations_endpoint(
 async def send_mdt_invite_endpoint(
     doctor_id: str,
     body: MdtInviteRequest,
-    principal: AuthPrincipal | None = Depends(get_optional_principal),
+    doctor: AuthPrincipal = Depends(require_doctor_role),
 ):
-    inviter = (
-        f"医师 {principal.sub}"
-        if principal and principal.role in ("doctor", "admin")
-        else "工作台分诊台"
-    )
+    inviter = f"医师 {doctor.sub}"
     try:
         created = mdt_store.send_mdt_invitation(
             doctor_id,
@@ -755,5 +805,22 @@ async def save_mdt_minutes_endpoint(
     if not updated:
         raise HTTPException(status_code=404, detail=f"未找到 MDT 会诊邀请：{invite_id}")
     return MdtInvitationRecord(**updated)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Deep Agents Long-Running Clinical Tasks (Doctor Only)
+# ---------------------------------------------------------------------------
+
+
+from app.agents.deep_tasks import DeepTaskRequest, DeepTaskResult, run_deep_task  # noqa: E402
+
+
+@router.post("/tasks/deep", response_model=DeepTaskResult)
+async def deep_task_endpoint(
+    body: DeepTaskRequest,
+    _doctor: AuthPrincipal = Depends(require_doctor_role),
+):
+    return run_deep_task(body)
+
 
 
